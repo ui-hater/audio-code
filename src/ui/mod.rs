@@ -227,7 +227,8 @@ impl UiContext<'_> {
         self.audio.sound(name).group(crate::audio::Group::Ui).play();
     }
 
-    /// Shortcut: key went down or repeats.
+    /// Shortcut: key went down or repeats. For keys that answer, activate or close something,
+    /// use `input.pressed`, so holding them does not trigger the next widget as well.
     pub fn key(&self, key: Key) -> bool {
         self.input.pressed_or_repeated(key)
     }
@@ -332,7 +333,10 @@ impl Ui {
 
     fn pop(&mut self, value: Option<Value>) {
         self.stack.pop();
-        if let Some(below) = self.stack.last_mut() {
+        // A widget that was covered before it could announce itself still opens normally.
+        if let Some(below) = self.stack.last_mut()
+            && !(matches!(below.state, State::Fresh) && value.is_none())
+        {
             below.state = State::Resume(value);
         }
     }
@@ -645,6 +649,51 @@ mod tests {
         h.frame(&[], "");
         h.frame(&[Key::Escape], "");
         assert_eq!(h.ui.confirmed("quit"), Some(false));
+    }
+
+    #[test]
+    fn held_enter_answers_only_once() {
+        let mut h = Harness::new();
+        h.ui.confirm("delete", "Delete everything?");
+        h.frame(&[], "");
+        h.input.push(KeyEvent::Down { key: Key::Enter, repeat: true });
+        h.frame(&[], "");
+        assert_eq!(h.ui.confirmed("delete"), None, "a key repeat is no answer");
+        h.frame(&[Key::Enter], "");
+        assert_eq!(h.ui.confirmed("delete"), Some(true));
+    }
+
+    #[test]
+    fn ambiguous_letters_do_not_answer() {
+        let mut h = Harness::new();
+        h.ui.open(Confirm::new("save", "Unsaved changes.").labels("Save", "Skip"));
+        h.frame(&[], "");
+        h.frame(&[], "s");
+        assert_eq!(h.ui.confirmed("save"), None);
+    }
+
+    #[test]
+    fn covered_widget_still_opens_with_its_title() {
+        let mut h = Harness::new();
+        h.ui.open(Menu::new("main", "Main menu").button("play", "Play"));
+        h.ui.message("news", "Welcome");
+        h.frame(&[], "");
+        assert_eq!(h.speech.last(), Some("Welcome"));
+        h.frame(&[Key::Enter], "");
+        h.frame(&[], "");
+        assert_eq!(h.speech.last(), Some("Main menu. Play"));
+    }
+
+    #[test]
+    fn slider_limits() {
+        let mut h = Harness::new();
+        // Swapped limits do not crash, and the end is reachable when it is not on the grid.
+        h.ui.open(Menu::new("m", "").slider("s", "S", 90.0, 94.0, 0.0, 10.0));
+        h.frame(&[], "");
+        h.frame(&[Key::Right], "");
+        assert_eq!(h.ui.value("m", "s"), Some(Value::Number(94.0)));
+        h.frame(&[Key::Left], "");
+        assert_eq!(h.ui.value("m", "s"), Some(Value::Number(80.0)));
     }
 
     #[test]

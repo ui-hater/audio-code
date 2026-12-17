@@ -127,7 +127,7 @@ impl Lang {
     /// Switches the language. `"de-AT"` falls back to `"de"`. Returns `false` (and keeps the
     /// current language) if no texts exist for it. English and German always exist, because
     /// the engine's own texts are built in. To remember the choice, use
-    /// [`Context::set_language`](crate::Context::set_language)(crate::Context::set_language) instead.
+    /// [`Context::set_language`](crate::Context::set_language) instead.
     pub fn set(&mut self, code: &str) -> bool {
         match self.resolve(code) {
             Some(code) => {
@@ -208,9 +208,11 @@ impl Lang {
 
     /// Like [`Lang::plural`] with more placeholders.
     pub fn plural_with(&self, key: &str, n: i64, args: &[(&str, &dyn Display)]) -> String {
-        let form = format!("{key}.{}", if n.abs() == 1 { "one" } else { "other" });
+        let form = format!("{key}.{}", if n.unsigned_abs() == 1 { "one" } else { "other" });
         let text = if self.has(&form) { self.get(&form) } else { self.get(key) };
-        fill(fill(text, &[("n", &n)]), args)
+        let mut all: Vec<(&str, &dyn Display)> = vec![("n", &n)];
+        all.extend_from_slice(args);
+        fill(text, &all)
     }
 
     /// The player's system language (e.g. `"de"`), if the system tells.
@@ -248,7 +250,7 @@ impl Lang {
         let height = d.z.round() as i64;
         if height != 0 {
             let key = if height > 0 { "describe.above" } else { "describe.below" };
-            let meters = self.plural("unit.meters", height.abs());
+            let meters = self.plural("unit.meters", height.saturating_abs());
             text.push_str(", ");
             text.push_str(&self.format(key, &[("distance", &meters)]));
         }
@@ -316,14 +318,30 @@ fn normalize(code: &str) -> String {
     code.trim().replace('_', "-").to_lowercase()
 }
 
-fn fill(mut text: String, args: &[(&str, &dyn Display)]) -> String {
-    for (name, value) in args {
-        let pattern = format!("{{{name}}}");
-        if text.contains(&pattern) {
-            text = text.replace(&pattern, &value.to_string());
+/// Replaces `{name}` by the argument with that name. Values are inserted as they are: a player
+/// called `{points}` stays `{points}`.
+fn fill(text: String, args: &[(&str, &dyn Display)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let found = args.iter().find_map(|(name, value)| {
+            Some((value, rest[1..].strip_prefix(name)?.strip_prefix('}')?))
+        });
+        match found {
+            Some((value, after)) => {
+                out.push_str(&value.to_string());
+                rest = after;
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
         }
     }
-    text
+    out.push_str(rest);
+    out
 }
 
 /// Languages the engine's own texts are built in for.
@@ -478,6 +496,18 @@ mod tests {
         assert_eq!(lang.get("nothing"), "nothing");
         assert!(!lang.set("fr"));
         assert_eq!(lang.current(), "de");
+    }
+
+    #[test]
+    fn values_are_not_filled_again() {
+        let mut lang = lang();
+        lang.insert("en", "score", "{player} {{x} has {points}, {other}");
+        assert_eq!(
+            lang.format("score", &[("player", &"{points}"), ("points", &3), ("x", &"X")]),
+            "{points} {X has 3, {other}"
+        );
+        assert_eq!(lang.plural("coins", i64::MIN), format!("{} coins", i64::MIN));
+        lang.describe_position(Vec3::ZERO, 0.0, Vec3::new(1e30, 0.0, -1e30));
     }
 
     #[test]

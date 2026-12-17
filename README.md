@@ -320,7 +320,7 @@ crashes the game. Sounds made in code are registered under a name with
 
 ```toml
 [dependencies]
-audio-code = "0.1"
+audio-code = "0.3"
 ```
 
 Speech goes through [prism](https://github.com/ethindp/prism) (the `prism` feature, on by
@@ -344,7 +344,7 @@ prism is built as a shared library, so ship `prism.dll` (Linux: `libprism.so`, m
 To build without prism and without a C++ toolchain, turn off the default features:
 
 ```toml
-audio-code = { version = "0.1", default-features = false, features = ["macos"] }
+audio-code = { version = "0.3", default-features = false, features = ["macos"] }
 ```
 
 Speech is then printed to the console (or goes to VoiceOver / the system voice on macOS).

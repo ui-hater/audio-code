@@ -523,7 +523,7 @@ not create `CollisionStarted` (use `MoveResult::hits`).
 
 ### `ctx.physics.move_by(id: BodyId, delta: Vec3) -> MoveResult`
 
-Moves a body by `delta` meters.
+Moves a body by `delta` meters. An infinite or invalid `delta` moves nothing.
 
 ```rust
 let step = ctx.input.movement() * 3.0 * ctx.time.delta();

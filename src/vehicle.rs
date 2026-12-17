@@ -118,6 +118,8 @@ pub struct Vehicle {
 
     speed: f32,
     gear: i32,
+    /// The gear of the last `GearChanged` event.
+    reported_gear: i32,
     rpm: f32,
     engine_on: bool,
     fuel: f32,
@@ -171,6 +173,7 @@ impl Vehicle {
             handbrake: false,
             speed: 0.0,
             gear: 1,
+            reported_gear: 1,
             rpm: 800.0,
             engine_on: true,
             fuel: 0.0,
@@ -323,8 +326,8 @@ impl Vehicle {
     /// Starts with the engine off. Start it with [`Vehicle::start_engine`] or
     /// [`Context::start_engine`](crate::Context::start_engine).
     pub fn engine_off(mut self) -> Self {
-        self.engine_on = false;
-        self.rpm = 0.0;
+        self.stop_engine();
+        self.reported_gear = 0;
         self
     }
 
@@ -403,6 +406,8 @@ impl Vehicle {
         self.engine_on = true;
         if self.gear == 0 {
             self.gear = 1;
+            // Starting the engine is not a gear change.
+            self.reported_gear = 1;
         }
         self.rpm = self.rpm.max(self.idle_rpm);
         true
@@ -536,17 +541,18 @@ impl Vehicle {
             }
         }
 
-        let report = StepReport { gear_changed: self.update_gearbox(drive) };
-        (turn, report)
+        self.update_gearbox(drive);
+        let changed = self.gear != self.reported_gear;
+        self.reported_gear = self.gear;
+        (turn, StepReport { gear_changed: changed.then_some(self.gear) })
     }
 
-    /// Picks the gear from the speed and computes the rpm. Returns the new gear if it changed.
-    fn update_gearbox(&mut self, drive: f32) -> Option<i32> {
-        let before = self.gear;
+    /// Picks the gear from the speed and computes the rpm.
+    fn update_gearbox(&mut self, drive: f32) {
         if !self.engine_on {
             self.gear = 0;
             self.rpm = 0.0;
-            return (before != 0).then_some(0);
+            return;
         }
         let gears = self.gears.max(1) as i32;
         let band = |g: i32| self.top_speed * g as f32 / gears as f32;
@@ -568,7 +574,6 @@ impl Vehicle {
         let revving = drive.abs() * 0.3;
         let fraction = fraction.clamp(0.0, 1.0).max(revving);
         self.rpm = self.idle_rpm + (self.max_rpm - self.idle_rpm) * fraction;
-        (self.gear != before).then_some(self.gear)
     }
 
     /// Removes the speed going into an obstacle whose surface faces `normal`, keeping the
@@ -599,6 +604,26 @@ mod tests {
     use crate::prelude::*;
 
     const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn stopping_the_engine_reports_neutral() {
+        let mut w = World::new();
+        let car = w.add(Body::car(Vec3::ZERO));
+        w.step(DT);
+        assert_eq!(w.gear_changed(car), None);
+        w.vehicle_mut(car).unwrap().stop_engine();
+        w.step(DT);
+        assert_eq!(w.gear_changed(car), Some(0));
+        w.clear_events();
+        assert!(w.vehicle_mut(car).unwrap().start_engine());
+        w.step(DT);
+        assert_eq!(w.gear_changed(car), None, "starting is not shifting");
+
+        let parked = w.add(Body::car(Vec3::X * 20.0).with_vehicle(Vehicle::car().engine_off()));
+        assert_eq!(w.vehicle(parked).unwrap().gear(), 0);
+        w.step(DT);
+        assert_eq!(w.gear_changed(parked), None);
+    }
 
     fn run(world: &mut World, seconds: f32) {
         for _ in 0..(seconds / DT).round() as usize {

@@ -52,7 +52,7 @@ impl Widget for Message {
                 ui.speech.speak(line);
             }
         }
-        if ui.key(Key::Enter) || ui.key(Key::NumpadEnter) || ui.input.pressed(Key::Space) || ui.key(Key::Escape) {
+        if [Key::Enter, Key::NumpadEnter, Key::Space, Key::Escape].iter().any(|k| ui.input.pressed(*k)) {
             ui.play(UiSound::Close, None);
             ui.emit(UiEvent::Closed { id: self.id.clone() });
             return Status::Close;
@@ -62,7 +62,7 @@ impl Widget for Message {
 }
 
 /// A yes/no question. Arrows switch the answer, Enter confirms, Escape answers no.
-/// The first letters of the answers work as shortcuts.
+/// The first letters of the answers work as shortcuts, unless both start with the same letter.
 #[derive(Debug, Clone)]
 pub struct Confirm {
     id: String,
@@ -130,15 +130,16 @@ impl Widget for Confirm {
             ui.play(UiSound::Navigate, None);
             let text = self.current(ui);
             ui.speech.speak(text);
-        } else if ui.key(Key::Enter) || ui.key(Key::NumpadEnter) || ui.input.pressed(Key::Space) {
+        } else if ui.input.pressed(Key::Enter) || ui.input.pressed(Key::NumpadEnter) || ui.input.pressed(Key::Space) {
             return self.answer(self.selected_yes, ui);
-        } else if ui.key(Key::Escape) {
+        } else if ui.input.pressed(Key::Escape) {
             return self.answer(false, ui);
         } else if let Some(c) = ui.input.text().chars().next().and_then(|c| c.to_lowercase().next()) {
-            if Some(c) == first_lower(&self.label(true, ui)) {
+            let (yes, no) = (first_lower(&self.label(true, ui)), first_lower(&self.label(false, ui)));
+            if yes != no && Some(c) == yes {
                 return self.answer(true, ui);
             }
-            if Some(c) == first_lower(&self.label(false, ui)) {
+            if yes != no && Some(c) == no {
                 return self.answer(false, ui);
             }
         }
@@ -316,7 +317,7 @@ impl Widget for TextInput {
 
     fn update(&mut self, ui: &mut UiContext<'_>) -> Status {
         let word = ui.input.modifiers().control;
-        if ui.key(Key::Enter) || ui.key(Key::NumpadEnter) {
+        if ui.input.pressed(Key::Enter) || ui.input.pressed(Key::NumpadEnter) {
             if self.text.is_empty() && !self.allow_empty {
                 ui.play(UiSound::Edge, None);
                 let blank = ui.lang.get("ui.blank");
@@ -331,7 +332,7 @@ impl Widget for TextInput {
             ui.emit(UiEvent::TextSubmitted { id: self.id.clone(), text });
             return Status::Close;
         }
-        if ui.key(Key::Escape) {
+        if ui.input.pressed(Key::Escape) {
             ui.play(UiSound::Close, None);
             if !self.child {
                 ui.emit(UiEvent::Closed { id: self.id.clone() });

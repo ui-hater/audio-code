@@ -40,12 +40,15 @@
 //!   decrypted (wrong secret, edited or damaged) is not overwritten: it is renamed to
 //!   `<file>.broken`, the game starts with empty storage, and [`Storage::load_error`] says why.
 //! * An existing plain text save is read once and written encrypted on the next save, so
-//!   turning encryption on keeps the players' progress.
+//!   turning encryption on keeps the players' progress. This also means a player can replace
+//!   the encrypted file by a plain text one, so do not use the save file to prove anything
+//!   (for example a high score that counts online).
 //! * The secret is compiled into your game, so a determined player can dig it out of the
 //!   executable. Encryption stops casual cheating and accidental edits; it is not a safe place
 //!   for real secrets such as passwords.
 
 use std::collections::BTreeMap;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -104,8 +107,17 @@ impl Storage {
 
     fn load(path: PathBuf, key: Option<[u8; 32]>) -> Self {
         let mut storage = Self { path: Some(path.clone()), key, ..Self::default() };
-        let Ok(bytes) = std::fs::read(&path) else {
-            return storage;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return storage,
+            Err(e) => {
+                // There is a file, but it cannot be read now: never write over it.
+                let message = format!("the save file cannot be read ({e}); saving is disabled so it is not overwritten");
+                eprintln!("audio-code: could not load {}: {message}", path.display());
+                storage.path = None;
+                storage.load_error = Some(message);
+                return storage;
+            }
         };
         let text = match (bytes.strip_prefix(MAGIC), key) {
             (Some(sealed), Some(key)) => decrypt(&key, sealed),
@@ -124,7 +136,8 @@ impl Storage {
     }
 
     fn parse(&mut self, text: &str) {
-        for line in text.lines() {
+        // Some editors put a byte order mark at the start.
+        for line in text.trim_start_matches('\u{feff}').lines() {
             if let Some((key, value)) = line.split_once('=') {
                 self.values.insert(key.trim().to_string(), unescape(value.trim_start()));
             }
@@ -136,10 +149,17 @@ impl Storage {
         let Some(path) = self.path.clone() else {
             return;
         };
-        let mut backup = path.clone().into_os_string();
-        backup.push(".broken");
+        // An older broken file is kept too: `.broken`, `.broken2`, `.broken3`, ...
+        let backup = (1..1000)
+            .map(|i| {
+                let mut name = path.clone().into_os_string();
+                name.push(if i == 1 { ".broken".to_string() } else { format!(".broken{i}") });
+                PathBuf::from(name)
+            })
+            .find(|p| !p.exists())
+            .unwrap_or_else(|| path.with_extension("broken"));
         let message = match std::fs::rename(&path, &backup) {
-            Ok(()) => format!("{reason}; it was kept as {}", PathBuf::from(&backup).display()),
+            Ok(()) => format!("{reason}; it was kept as {}", backup.display()),
             Err(_) => {
                 // Could not move it: never write over it.
                 self.path = None;
@@ -185,7 +205,7 @@ impl Storage {
 
     /// Reads a value. Returns `None` if it is missing or cannot be parsed as `T`.
     pub fn get<T: FromStr>(&self, key: &str) -> Option<T> {
-        self.values.get(key).and_then(|v| v.parse().ok())
+        self.values.get(key.trim()).and_then(|v| v.parse().ok())
     }
 
     /// Reads a value, or `default` if it is missing or invalid.
@@ -199,31 +219,33 @@ impl Storage {
     /// If `key` contains `=` or a line break.
     pub fn set(&mut self, key: &str, value: impl ToString) {
         assert!(!key.contains(['=', '\n', '\r']), "storage keys must not contain '=' or line breaks");
+        let key = key.trim();
         let value = value.to_string();
         if self.values.get(key) != Some(&value) {
-            self.values.insert(key.trim().to_string(), value);
+            self.values.insert(key.to_string(), value);
             self.dirty = true;
         }
     }
 
     /// Adds `amount` to a number (missing counts as 0) and returns the new value.
-    /// Handy for statistics: `ctx.storage.add("games_played", 1)`.
+    /// Handy for statistics: `ctx.storage.add("games_played", 1)`. Stops at the largest and
+    /// smallest `i64`.
     pub fn add(&mut self, key: &str, amount: i64) -> i64 {
-        let value = self.get_or::<i64>(key, 0) + amount;
+        let value = self.get_or::<i64>(key, 0).saturating_add(amount);
         self.set(key, value);
         value
     }
 
     /// Removes a value.
     pub fn remove(&mut self, key: &str) {
-        if self.values.remove(key).is_some() {
+        if self.values.remove(key.trim()).is_some() {
             self.dirty = true;
         }
     }
 
     /// Whether a value exists.
     pub fn contains(&self, key: &str) -> bool {
-        self.values.contains_key(key)
+        self.values.contains_key(key.trim())
     }
 
     /// All keys in alphabetical order.
@@ -239,7 +261,9 @@ impl Storage {
         }
     }
 
-    /// Writes changes to disk now. Does nothing for in-memory storage or without changes.
+    /// Writes changes to disk now. Does nothing for in-memory storage or without changes. The
+    /// old file is only replaced once the new one is complete, so a crash, a power cut or a
+    /// full disk cannot destroy the save.
     pub fn save(&mut self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -261,10 +285,39 @@ impl Storage {
             Some(key) => encrypt(key, text.as_bytes())?,
             None => text.into_bytes(),
         };
-        std::fs::write(path, bytes)?;
+        replace_file(path, &bytes)?;
         self.dirty = false;
         Ok(())
     }
+}
+
+/// Writes a new file next to `path`, then puts it in its place.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Follows links, so a linked save stays linked.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut temp = target.clone().into_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    // Left over from a crash. `create_new` below never writes through a link someone put there.
+    let _ = std::fs::remove_file(&temp);
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) else {
+        // No new files allowed in this folder, but the save itself may be writable.
+        return std::fs::write(&target, bytes);
+    };
+    let written = (|| {
+        if let Ok(old) = std::fs::metadata(&target) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = written.and_then(|()| {
+        // Renaming fails on Windows while another program has the save open.
+        std::fs::rename(&temp, &target).or_else(|_| std::fs::write(&target, bytes))
+    });
+    let _ = std::fs::remove_file(&temp); // already gone if it was renamed
+    result
 }
 
 /// Makes a 256 bit key from the secret word.
@@ -304,7 +357,9 @@ fn decrypt(key: &[u8; 32], sealed: &[u8]) -> std::result::Result<String, String>
 }
 
 fn escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
+    let text = value.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r");
+    // Spaces after the `=` are skipped when loading, so mark those that belong to the value.
+    if text.starts_with(char::is_whitespace) { format!("\\{text}") } else { text }
 }
 
 fn unescape(value: &str) -> String {
@@ -361,6 +416,42 @@ mod tests {
         assert!(s.get_or("on", false));
         assert_eq!(s.get_or("missing", 7), 7);
         assert_eq!(s.get::<u32>("name"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_spaces_limits_and_old_files() {
+        let dir = std::env::temp_dir().join(format!("audio-code-edge-{}", std::process::id()));
+        let path = dir.join("test.save");
+        let mut s = Storage::open(&path);
+        s.set("text", "  two spaces ");
+        s.set(" key ", 1);
+        assert_eq!(s.get::<i32>(" key "), Some(1));
+        s.set("big", i64::MAX);
+        assert_eq!(s.add("big", 1), i64::MAX);
+        s.save().unwrap();
+        s.set("more", 1);
+        s.save().unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file stays behind");
+        let s = Storage::open(&path);
+        assert_eq!(s.get::<String>("text").as_deref(), Some("  two spaces "));
+
+        std::fs::write(&path, "\u{feff}first = 1\n").unwrap();
+        assert_eq!(Storage::open(&path).get::<i32>("first"), Some(1));
+
+        // Two broken files in a row: both are kept.
+        for bytes in [[0xff, 1], [0xff, 2]] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(Storage::open(&path).load_error().is_some());
+        }
+        assert_eq!(std::fs::read(dir.join("test.save.broken")).unwrap(), [0xff, 1]);
+        assert_eq!(std::fs::read(dir.join("test.save.broken2")).unwrap(), [0xff, 2]);
+
+        // Something that is there but unreadable (here a folder) is never written over.
+        let mut s = Storage::open(&dir);
+        assert!(s.load_error().is_some());
+        s.set("x", 1);
+        s.save().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

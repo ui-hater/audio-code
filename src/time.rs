@@ -341,7 +341,7 @@ impl Cooldown {
 
     /// Seconds until ready (0.0 if ready).
     pub fn remaining(&self) -> f32 {
-        if self.ready() { 0.0 } else { self.length - self.timer.elapsed_secs() }
+        if self.ready() { 0.0 } else { (self.length - self.timer.elapsed_secs()).max(0.0) }
     }
 
     /// Changes the cooldown length.
@@ -377,8 +377,8 @@ impl Interval {
     pub fn tick(&mut self) -> bool {
         let elapsed = self.timer.elapsed_secs();
         if elapsed >= self.every {
-            // Keep the remainder so the rhythm stays steady.
-            self.timer.set((elapsed - self.every).min(self.every));
+            // Keep the remainder so the rhythm stays steady, without the missed intervals.
+            self.timer.set(elapsed % self.every);
             true
         } else {
             false
@@ -431,6 +431,15 @@ mod tests {
         t.advance(base + Duration::from_millis(100));
         assert_eq!(t.delta(), 0.0);
         assert!(t.real_delta() > 0.0);
+    }
+
+    #[test]
+    fn interval_reports_missed_ticks_once() {
+        let mut i = Interval::new(10.0);
+        i.timer.set(35.0);
+        assert!(i.tick());
+        assert!(!i.tick());
+        assert!((i.timer.elapsed_secs() - 5.0).abs() < 0.5, "the rhythm stays");
     }
 
     #[test]

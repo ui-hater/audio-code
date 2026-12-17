@@ -18,8 +18,8 @@ use audio_code::net::Arg;     // only for matching on raw values
 
 ### `ctx.net.set_name(name: impl Into<String>)`
 
-The name others see. Default `"Player"`. Control characters are removed and the name is cut
-to 32 characters. Call before `host` or `join`.
+The name others see. Default `"Player"`, also for an empty name. Control characters are
+removed and the name is cut to 32 characters. Call before `host` or `join`.
 
 ```rust
 let name: String = ctx.storage.get_or("name", "Player".to_string());
@@ -342,7 +342,8 @@ if packet.is("chat") { /* ... */ }
 The value at `index`, converted. Never panics: a missing or unfitting value gives `0`,
 `0.0`, `false`, `""`, `Vec2::ZERO`, `Vec3::ZERO`, `PeerId::SERVER` or `&[]`. Whole and
 decimal numbers convert into each other, `bool` gives 0 / 1, text is parsed as a number,
-a `Vec2` becomes a `Vec3` with z = 0.
+a `Vec2` becomes a `Vec3` with z = 0. Infinite and invalid (NaN) numbers give zero in
+`float`, `vec2` and `vec3`; `get` shows the value as it was sent.
 
 ```rust
 let packet = Packet::new("move").with(vec3(1.0, 2.0, 0.0)).with(90);

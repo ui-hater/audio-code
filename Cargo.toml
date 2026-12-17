@@ -1,6 +1,6 @@
 [package]
 name = "audio-code"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "A simple, high level game engine for audio games: 3D sound, speech, virtual menus, physics, timing and online play. No graphics required."
 license = "MIT"

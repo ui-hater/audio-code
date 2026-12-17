@@ -176,7 +176,8 @@ impl Menu {
     /// `slider("volume", "Volume", 80.0, 0.0, 100.0, 5.0)` starts at 80 and goes from 0 to
     /// 100 in steps of 5. Read the value with `Value::as_f32`.
     pub fn slider(self, id: impl Into<String>, label: impl Into<String>, value: f32, min: f32, max: f32, step: f32) -> Self {
-        let value = value.clamp(min, max);
+        let (min, max) = (min.min(max), max.max(min));
+        let value = value.max(min).min(max);
         self.push(id, label, ItemKind::Slider { value, min, max, step: step.abs().max(f32::EPSILON) })
     }
 
@@ -341,10 +342,17 @@ impl Menu {
                 true
             }
             ItemKind::Slider { value, min, max, step } => {
-                let new = (*value + *step * steps as f32).clamp(*min, *max);
-                // Snap to the step grid to avoid 0.30000000004.
-                let new = ((new - *min) / *step).round() * *step + *min;
-                let new = new.clamp(*min, *max);
+                let target = *value + *step * steps as f32;
+                let new = if target >= *max {
+                    *max
+                } else if target <= *min {
+                    *min
+                } else if *step > 0.0 {
+                    // Snap to the step grid to avoid 0.30000000004.
+                    (((target - *min) / *step).round() * *step + *min).max(*min).min(*max)
+                } else {
+                    *value
+                };
                 let changed = new != *value;
                 *value = new;
                 changed
@@ -406,7 +414,7 @@ impl Widget for Menu {
 
     fn update(&mut self, ui: &mut UiContext<'_>) -> Status {
         if self.items.is_empty() {
-            if self.closable && ui.key(Key::Escape) {
+            if self.closable && ui.input.pressed(Key::Escape) {
                 ui.emit(UiEvent::Closed { id: self.id.clone() });
                 return Status::Close;
             }
@@ -455,7 +463,7 @@ impl Widget for Menu {
                 self.play(ui, UiSound::Edge);
                 self.speak_value(ui);
             }
-        } else if ui.key(Key::Enter) || ui.key(Key::NumpadEnter) || ui.input.pressed(Key::Space) {
+        } else if ui.input.pressed(Key::Enter) || ui.input.pressed(Key::NumpadEnter) || ui.input.pressed(Key::Space) {
             let item = &self.items[self.index];
             match &item.kind {
                 ItemKind::Button => {
@@ -483,7 +491,7 @@ impl Widget for Menu {
                 }
                 ItemKind::Slider { .. } | ItemKind::Label => self.announce(ui, false),
             }
-        } else if ui.key(Key::Escape) && self.closable {
+        } else if ui.input.pressed(Key::Escape) && self.closable {
             self.play(ui, UiSound::Close);
             ui.emit(UiEvent::Closed { id: self.id.clone() });
             return Status::Close;

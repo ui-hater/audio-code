@@ -132,6 +132,7 @@ impl Speech {
     }
 
     fn say(&mut self, text: &str, interrupt: bool) {
+        let text = &clean(text);
         if text.is_empty() {
             return;
         }
@@ -144,7 +145,7 @@ impl Speech {
         }
         let sent = self.send(Command::Speak { text: text.to_string(), interrupt });
         if self.echo() || !sent {
-            println!("{text}");
+            print_line(text);
         }
     }
 
@@ -160,7 +161,7 @@ impl Speech {
 
     /// Shows text on a braille display only.
     pub fn braille(&mut self, text: impl AsRef<str>) {
-        self.send(Command::Braille(text.as_ref().to_string()));
+        self.send(Command::Braille(clean(text.as_ref())));
     }
 
     /// Silences speech immediately.
@@ -277,6 +278,23 @@ impl Speech {
     }
 }
 
+/// Removes control characters except line breaks and tabs. Texts can come from other players,
+/// and escape sequences could take over the terminal of a server that prints them.
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
+/// Like `println!`, but a closed console does not crash the game.
+fn print_line(text: &str) {
+    #[cfg(test)]
+    println!("{text}"); // captured by the test runner
+    #[cfg(not(test))]
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "{text}");
+    }
+}
+
 /// Starts the output thread, or returns `None` if no output is compiled in.
 fn spawn(shared: Arc<Shared>) -> Option<Sender<Command>> {
     if !cfg!(any(feature = "prism", all(target_os = "macos", feature = "macos"))) {
@@ -301,6 +319,15 @@ fn spawn(shared: Arc<Shared>) -> Option<Sender<Command>> {
 
         eprintln!("audio-code: no speech output found ({}); printing to console", reasons.join("; "));
         shared.set_voices(Vec::new());
+        // What was said while the outputs were tried must not get lost.
+        let printed = shared.echo.swap(true, Ordering::Relaxed);
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Speak { text, .. } = cmd
+                && !printed
+            {
+                print_line(&text);
+            }
+        }
         // Dropping the receiver makes Speech switch to console output.
         drop(rx);
     });
@@ -359,6 +386,14 @@ fn run_prism(_: &Receiver<Command>, _: &Shared) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_characters_are_removed() {
+        assert_eq!(clean("a\u{1b}[2Jb\u{7}\u{9b}\0\r\nc\td"), "a[2Jb\nc\td");
+        let mut speech = Speech::console();
+        speech.speak("\u{1b}]0;title\u{7}hello");
+        assert_eq!(speech.last(), Some("]0;titlehello"));
+    }
 
     #[test]
     fn console_has_no_voices() {

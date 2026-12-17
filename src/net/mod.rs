@@ -61,12 +61,13 @@ mod crypto;
 mod packet;
 mod wire;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 pub use packet::{Arg, Packet};
 
@@ -78,6 +79,10 @@ pub const DEFAULT_PORT: u16 = 7777;
 
 /// Names are cut to this many characters.
 const MAX_NAME: usize = 32;
+/// The name of players who did not choose one.
+const DEFAULT_NAME: &str = "Player";
+/// How long quitting the game waits for the goodbyes to go out.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
 /// A connected player. On a client the server is [`PeerId::SERVER`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -168,6 +173,8 @@ struct Peer {
 pub struct Net {
     state: State,
     events_rx: Option<Receiver<Event>>,
+    /// Reports that arrived but wait for the next frame.
+    inbox: VecDeque<Event>,
     peers: BTreeMap<PeerId, Peer>,
     pub(crate) events: Vec<NetEvent>,
     /// Events made by the game itself (kick, failed start), shown next frame.
@@ -199,19 +206,20 @@ impl Net {
         Self {
             state: State::Offline,
             events_rx: None,
+            inbox: VecDeque::new(),
             peers: BTreeMap::new(),
             events: Vec::new(),
             pending: Vec::new(),
             game: game.into(),
             version: String::new(),
-            name: "Player".into(),
+            name: DEFAULT_NAME.into(),
             max_players: 32,
             id: PeerId::SERVER,
             warned_offline: false,
         }
     }
 
-    /// The name others see (default `"Player"`, at most 32 characters). Set it before
+    /// The name others see (default `"Player"`, also when empty; at most 32 characters). Set it before
     /// [`Net::host`] or [`Net::join`].
     pub fn set_name(&mut self, name: impl Into<String>) {
         self.name = clean_name(&name.into());
@@ -292,8 +300,21 @@ impl Net {
         }
         self.state = State::Offline;
         self.events_rx = None;
+        self.inbox.clear();
+        self.pending.clear();
         self.id = PeerId::SERVER;
         self.warned_offline = false;
+    }
+
+    /// Like [`Net::close`], but waits briefly until the others were told, because the program
+    /// ends right after it. Called by the engine when the game quits.
+    pub(crate) fn shutdown(&mut self) {
+        let open: Vec<_> = self.peers.values().map(|p| p.link.shared()).collect();
+        self.close();
+        let start = Instant::now();
+        while open.iter().any(|c| !c.is_done()) && start.elapsed() < SHUTDOWN_WAIT {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Host: sends a player away. They get [`Reason::Kicked`] with `reason` (may be empty).
@@ -311,7 +332,9 @@ impl Net {
     /// Sends a packet to one peer. On a client, the only peer is [`PeerId::SERVER`]. Does
     /// nothing if the peer is not connected.
     pub fn send(&mut self, peer: PeerId, packet: impl Into<Packet>) {
-        let bytes = encode(packet.into());
+        let Some(bytes) = encode(packet.into()) else {
+            return;
+        };
         match self.peers.get(&peer) {
             Some(p) => p.link.send(bytes),
             None => self.warn_offline(),
@@ -336,7 +359,9 @@ impl Net {
             }
             return;
         }
-        let bytes = encode(packet);
+        let Some(bytes) = encode(packet) else {
+            return;
+        };
         for (_, p) in self.peers.iter().filter(|(id, _)| keep(**id)) {
             p.link.send(bytes.clone());
         }
@@ -483,12 +508,17 @@ impl Net {
     /// Collects what the background threads reported. Called by the engine every frame.
     pub(crate) fn update(&mut self) {
         self.events = std::mem::take(&mut self.pending);
-        let Some(rx) = &self.events_rx else {
-            return;
-        };
-        let reports: Vec<Event> = rx.try_iter().collect();
-        for report in reports {
+        if let Some(rx) = &self.events_rx {
+            self.inbox.extend(rx.try_iter());
+        }
+        while let Some(report) = self.inbox.pop_front() {
+            let welcome = matches!(report, Event::Welcome { .. });
             self.handle(report);
+            if welcome {
+                // Games usually switch scenes when the connection is ready. Packets that came
+                // right behind it wait for the next frame, so the new scene gets them.
+                break;
+            }
         }
     }
 
@@ -513,6 +543,7 @@ impl Net {
                     return;
                 }
                 let peer = PeerId(link.id);
+                link.accept();
                 link.send_frame(&Frame::Welcome { id: link.id, name: self.name.clone() });
                 self.peers.insert(peer, Peer { name: clean_name(&name), link, ping: 0.0 });
                 self.events.push(NetEvent::Connected(peer));
@@ -523,7 +554,7 @@ impl Net {
                 self.peers.insert(PeerId::SERVER, Peer { name: clean_name(&name), link, ping: 0.0 });
                 self.events.push(NetEvent::Connected(PeerId::SERVER));
             }
-            Event::Data { peer, packet } => {
+            Event::Data { peer, packet, .. } => {
                 let peer = PeerId(peer);
                 if self.peers.contains_key(&peer) {
                     self.events.push(NetEvent::Message(peer, packet));
@@ -544,6 +575,7 @@ impl Net {
                 if !self.is_host() && peer == PeerId::SERVER {
                     self.state = State::Offline;
                     self.events_rx = None;
+                    self.inbox.clear();
                     self.id = PeerId::SERVER;
                 }
             }
@@ -557,23 +589,26 @@ impl Drop for Net {
     }
 }
 
-fn encode(packet: Packet) -> Arc<[u8]> {
+/// The packet as a frame, or `None` (with a warning) if it is too large.
+fn encode(packet: Packet) -> Option<Arc<[u8]>> {
     let bytes = Frame::Data(packet).encode();
     if bytes.len() > wire::MAX_FRAME {
         eprintln!("audio-code: a packet of {} bytes is too large to send (at most 1 MB); it was dropped", bytes.len());
-        return Arc::from(&[][..]);
+        return None;
     }
-    bytes.into()
+    Some(bytes.into())
 }
 
 fn clean_name(name: &str) -> String {
-    name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect::<String>().trim().to_string()
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name: String = name.trim().chars().take(MAX_NAME).collect();
+    let name = name.trim_end();
+    if name.is_empty() { DEFAULT_NAME.to_string() } else { name.to_string() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     /// Updates all nets until `done` holds or eight seconds pass (Windows takes two seconds
     /// to report a refused connection).
@@ -668,6 +703,62 @@ mod tests {
         server.close();
         let events = pump(&mut [&mut b], |n| !n[0].is_online());
         assert_eq!(events[0], [NetEvent::Disconnected(PeerId::SERVER, Reason::Closed)]);
+    }
+
+    #[test]
+    fn too_large_packets_are_dropped_but_the_connection_stays() {
+        let (mut server, address) = host();
+        let mut client = Net::new("game");
+        client.join(&address);
+        pump(&mut [&mut server, &mut client], |n| n[0].player_count() == 1 && n[1].is_client());
+        client.send_all(Packet::new("big").with(vec![0u8; wire::MAX_FRAME]));
+        client.send_all(Packet::new("largest").with(vec![0u8; wire::MAX_FRAME - 100]));
+        client.send_all("small");
+        let events = pump(&mut [&mut server, &mut client], |n| !n[0].received("small").is_empty());
+        let kinds: Vec<&str> = events[0]
+            .iter()
+            .map(|e| match e {
+                NetEvent::Message(_, p) => p.kind(),
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["largest", "small"]);
+        assert!(client.is_client());
+    }
+
+    #[test]
+    fn packets_behind_the_welcome_come_one_frame_later() {
+        let (mut server, address) = host();
+        let mut client = Net::new("game");
+        client.join(&address);
+        pump(&mut [&mut server], |n| n[0].player_count() == 1);
+        server.send_all("state");
+        std::thread::sleep(Duration::from_millis(300));
+        client.update();
+        assert_eq!(client.events(), [NetEvent::Connected(PeerId::SERVER)]);
+        client.update();
+        assert_eq!(client.events(), [NetEvent::Message(PeerId::SERVER, Packet::new("state"))]);
+    }
+
+    #[test]
+    fn quitting_says_goodbye_first() {
+        let (mut server, address) = host();
+        let mut client = Net::new("game");
+        client.join(&address);
+        pump(&mut [&mut server, &mut client], |n| n[0].player_count() == 1 && n[1].is_client());
+        let connection = client.peers[&PeerId::SERVER].link.shared();
+        client.shutdown();
+        assert!(connection.is_done());
+        let events = pump(&mut [&mut server], |n| n[0].player_count() == 0);
+        assert!(matches!(events[0].as_slice(), [NetEvent::Disconnected(_, Reason::Left)]));
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name("  An\u{1b}na\n "), "Anna");
+        assert_eq!(clean_name(" \u{0} "), "Player");
+        assert_eq!(clean_name(&format!("{}x", " ".repeat(50))), "x");
+        assert_eq!(clean_name(&"a".repeat(50)).len(), MAX_NAME);
     }
 
     #[test]

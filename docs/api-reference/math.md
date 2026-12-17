@@ -222,7 +222,7 @@ ctx.time.after("growl", delay);
 
 ### `random::int(min: i64, max: i64) -> i64`
 
-Random integer in `min..=max` (both included).
+Random integer in `min..=max` (both included, in either order).
 
 ```rust
 let damage = random::int(5, 10);

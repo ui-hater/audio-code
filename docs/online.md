@@ -113,7 +113,8 @@ for (from, packet) in ctx.net.received("move") {
 ```
 
 The getters never crash. A missing value or one of another type gives a neutral result:
-`0`, `0.0`, `false`, `""`, `Vec3::ZERO`. Numbers convert between whole and decimal.
+`0`, `0.0`, `false`, `""`, `Vec3::ZERO`. Numbers convert between whole and decimal. Infinite
+and invalid numbers become zero, so nobody can break your calculations with them.
 
 A packet without values can be written as text: `ctx.net.send_all("ready")`.
 
@@ -127,7 +128,7 @@ A packet without values can be written as text: `ctx.net.send_all("ready")`.
 | A client to the host | `ctx.net.send(PeerId::SERVER, packet)` or `send_all` |
 
 Packets arrive complete, unchanged and in the order they were sent. A packet can be up to
-1 MB. Sending while not connected does nothing.
+1 MB; larger ones are dropped with a warning. Sending while not connected does nothing.
 
 ## Receiving
 
@@ -142,7 +143,8 @@ Network events live for one frame, like key presses:
 | Everything in order | `ctx.net.events()` |
 
 On a client, the only peer is the host, `PeerId::SERVER`: `joined()` contains it when the
-connection is ready, `left()` when it ends.
+connection is ready, `left()` when it ends. The first packets come in the frame after that, so
+you can switch to the game scene when the connection is ready without missing any.
 
 Scenes can also handle events in a callback, like `on_ui`:
 
@@ -210,6 +212,12 @@ for (_, packet) in ctx.net.received("pos") {
 Because the host has the final say, players cannot cheat by changing their own game, and
 everybody hears the same game. Things that happen by chance (dice, loot, spawn points) are
 rolled on the host and sent to the clients.
+
+Anybody can change their copy of the game and send whatever they like. The engine makes sure
+that every packet is well formed, comes from the player it says (`from`) and does not use up
+your memory. What is **in** it is up to you: check that a player is not moving too far, does
+not name a sound file or a path, and is who the packet claims. Use `from`, not an id inside
+the packet, to know who sent it.
 
 When a player joins, the host sends the current state (who is where, the score) to the new
 player with `ctx.net.send(player, ..)`.
@@ -286,4 +294,6 @@ normal game otherwise.
 - Without `wss://`, the encryption protects against listening in, not against someone
   posing as the server (see [WebSockets and encryption](#websockets-and-encryption)).
 - The host cannot serve `wss://` itself; a web server in front of it does that.
+- A player who sends faster than your game reads is slowed down. One who does not receive what
+  you send (32 MB waiting) is disconnected with `Reason::Lost`.
 - The host's own address is not hidden from players who join.

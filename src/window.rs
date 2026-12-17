@@ -89,13 +89,21 @@ impl ApplicationHandler for App {
                     }
                 }
                 ElementState::Released => {
-                    if let Some(key) = self.down.remove(&event.physical_key).or_else(|| map_key(&event)) {
+                    // With both shift keys down, the first release must not let go of shift.
+                    if let Some(key) = self.down.remove(&event.physical_key).or_else(|| map_key(&event))
+                        && !self.down.values().any(|k| *k == key)
+                    {
                         self.runner.key_up(key);
                     }
                 }
             },
             _ => {}
         }
+    }
+
+    /// Also reached when the system ends the game (Command+Q on macOS).
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.runner.shutdown();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

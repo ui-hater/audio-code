@@ -92,7 +92,8 @@ ctx.storage.clear();
 ### `ctx.storage.save() -> Result<()>`
 
 Writes changes to disk now and creates the folder if needed. Does nothing without changes
-or for in-memory storage. Saving also happens automatically when the game quits.
+or for in-memory storage. Saving also happens automatically when the game quits. The old file
+is only replaced once the new one is complete, so a crash cannot destroy the save.
 
 ```rust
 if let Err(e) = ctx.storage.save() {
@@ -128,8 +129,9 @@ Optional. With `Engine::encrypt_save(secret)` (or `Storage::open_encrypted`) the
 encrypted and authenticated with XChaCha20-Poly1305, using a key made from `secret`.
 `get` / `set` work the same. Plain text saves still load and are written encrypted on the
 next save. A file that cannot be decrypted (edited, damaged, other secret) is renamed to
-`<file>.broken` instead of being overwritten, and the storage starts empty. The secret is
-compiled into the game, so this stops casual editing, not a determined attacker.
+`<file>.broken` (`.broken2`, ... if that exists) instead of being overwritten, and the storage
+starts empty. The secret is compiled into the game, and a plain text file put in its place is
+accepted, so this stops casual editing, not a determined attacker.
 
 ### `Storage::open_encrypted(path: impl Into<PathBuf>, secret: &str) -> Storage`
 
@@ -146,7 +148,8 @@ let _ = slot.save();
 
 Why the save file could not be loaded: wrong secret, edited or damaged, or encrypted
 while no secret was given. The file was kept as `<file>.broken`. `None` when loading worked
-or there was no file. Plain `Storage::open` also reports a file that is encrypted or not
+or there was no file. A file that exists but cannot be read (locked, no permission) is
+reported too; it stays where it is and saving is turned off. Plain `Storage::open` also reports a file that is encrypted or not
 valid text.
 
 ```rust

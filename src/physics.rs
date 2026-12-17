@@ -24,7 +24,7 @@
 //! ```
 //! See [the coordinate system](crate::math) for axis directions.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::Vec3;
 
@@ -306,6 +306,11 @@ impl Body {
         self.position + self.shape.half_extents()
     }
 
+    /// The mass for calculations, never zero.
+    fn safe_mass(&self) -> f32 {
+        self.mass.max(0.001)
+    }
+
     fn is_solid(&self) -> bool {
         self.kind != BodyKind::Sensor
     }
@@ -446,8 +451,8 @@ pub struct World {
     bodies: BTreeMap<BodyId, Body>,
     next_id: u32,
     gravity: Vec3,
-    contacts: HashSet<(BodyId, BodyId)>,
-    sensor_overlaps: HashSet<(BodyId, BodyId)>,
+    contacts: BTreeSet<(BodyId, BodyId)>,
+    sensor_overlaps: BTreeSet<(BodyId, BodyId)>,
     events: Vec<PhysicsEvent>,
 }
 
@@ -525,8 +530,8 @@ impl World {
             bodies: BTreeMap::new(),
             next_id: 1,
             gravity: Vec3::ZERO,
-            contacts: HashSet::new(),
-            sensor_overlaps: HashSet::new(),
+            contacts: BTreeSet::new(),
+            sensor_overlaps: BTreeSet::new(),
             events: Vec::new(),
         }
     }
@@ -757,11 +762,15 @@ impl World {
     /// Moves a body by `delta` meters right now, sliding along and stopping at solid bodies,
     /// and pushing dynamic bodies out of the way. This is the easiest way to move a player:
     /// walls block, and you learn what was hit. Sensor events are updated at once;
-    /// [`PhysicsEvent::CollisionStarted`] is not created.
+    /// [`PhysicsEvent::CollisionStarted`] is not created. An infinite or invalid `delta`
+    /// moves nothing.
     pub fn move_by(&mut self, id: BodyId, delta: Vec3) -> MoveResult {
         let Some(body) = self.bodies.get(&id) else {
             return MoveResult::default();
         };
+        if !delta.is_finite() {
+            return MoveResult::default();
+        }
         let start = body.position;
         let size = body.shape.half_extents().min_element().max(0.01);
         let steps = ((delta.length() / size).ceil() as usize).clamp(1, 1000);
@@ -818,7 +827,9 @@ impl World {
             let other_body = &self.bodies[&other];
             let share = match (body.kind, other_body.kind) {
                 (BodyKind::Kinematic, BodyKind::Dynamic) => 1.0,
-                (BodyKind::Dynamic, BodyKind::Dynamic) => body.mass / (body.mass + other_body.mass),
+                (BodyKind::Dynamic, BodyKind::Dynamic) => {
+                    body.safe_mass() / (body.safe_mass() + other_body.safe_mass())
+                }
                 _ => 0.0,
             };
             let mut moved_other = 0.0;
@@ -885,7 +896,7 @@ impl World {
         let ids: Vec<BodyId> = self.bodies.keys().copied().collect();
         let gravity = self.gravity;
         let up = self.up();
-        let mut touching = HashSet::new();
+        let mut touching = BTreeSet::new();
 
         // Vehicles drive like characters (move_by), so walls stop them.
         for &id in &ids {
@@ -916,7 +927,7 @@ impl World {
             }
 
             let force = std::mem::take(&mut body.force);
-            body.velocity += (gravity * body.gravity_scale + force / body.mass) * dt;
+            body.velocity += (gravity * body.gravity_scale + force / body.safe_mass()) * dt;
             if body.damping > 0.0 {
                 body.velocity *= (1.0 - body.damping * dt).max(0.0);
             }
@@ -1040,7 +1051,7 @@ impl World {
         let restitution = a.bounciness.max(b.bounciness);
         if b.kind == BodyKind::Dynamic {
             // Exchange momentum like billiard balls.
-            let (ma, mb) = (a.mass, b.mass);
+            let (ma, mb) = (a.safe_mass(), b.safe_mass());
             let j = -(1.0 + restitution) * closing / (1.0 / ma + 1.0 / mb);
             if let Some(a) = self.bodies.get_mut(&id) {
                 a.velocity += n * (j / ma);

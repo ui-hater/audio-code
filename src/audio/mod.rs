@@ -318,11 +318,9 @@ impl Audio {
     /// Plays a generated sine beep of `frequency` hertz (e.g. 880.0) for `seconds`. Great
     /// for prototyping before you have sound files.
     pub fn play_tone(&mut self, frequency: f32, seconds: f32) -> Sound {
-        let name = format!("tone:{frequency}:{seconds}");
-        if !self.cache.contains_key(&name) {
-            self.register(name.clone(), SoundData::tone(frequency, seconds, 0.4));
-        }
-        self.play(&name)
+        // Not cached: a tone that changes with a score or a distance would fill the memory.
+        let slot = Arc::new(SoundSlot::ready(SoundData::tone(frequency, seconds, 0.4)));
+        self.start(Settings::new(self), slot)
     }
 
     fn start(&mut self, b: Settings, slot: Arc<SoundSlot>) -> Sound {
@@ -332,7 +330,7 @@ impl Audio {
         let mut voice = Voice::new(id, slot, shared.clone(), b.group);
         voice.looping = b.looping;
         voice.paused = b.paused;
-        voice.pitch = b.pitch.clamp(0.01, 16.0);
+        voice.pitch = mixer::valid_pitch(b.pitch);
         voice.pan = b.pan.clamp(-1.0, 1.0);
         voice.volume = b.volume.max(0.0);
         voice.target_volume = voice.volume;

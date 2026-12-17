@@ -119,7 +119,9 @@ impl Field {
     fn add(&mut self, ctx: &mut Context, id: PeerId, name: &str, position: Vec3) {
         let sound = ctx.audio.play_looped_at("other", position);
         sound.set_pitch(1.0 + id.number() as f32 * 0.15);
-        self.others.insert(id, Other { name: name.to_string(), position, sound });
+        if let Some(old) = self.others.insert(id, Other { name: name.to_string(), position, sound }) {
+            old.sound.stop();
+        }
     }
 
     fn remove(&mut self, ctx: &mut Context, id: PeerId) {

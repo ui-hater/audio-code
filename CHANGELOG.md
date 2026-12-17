@@ -1,7 +1,71 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
+Security:
+
+- Online play: nobody can fill a host's (or client's) memory or keep it busy any more.
+  - Clients get 5 seconds in total to say hello, and at most 64 may be on their way in. The
+    oldest one makes room, so idle connections cannot lock players out.
+  - Messages before the hello are limited to 64 KB. Packets sent before the game let a client
+    in end the connection.
+  - A connection whose packets the game does not handle in time is read more slowly (4 MB may
+    wait). One that does not read what it is sent is closed (after 32 MB).
+  - Answers to pings nobody sent are ignored, and one busy connection can no longer hold up
+    its own sending.
+- `Packet::float`, `vec2` and `vec3` give zero for infinite and invalid numbers, which another
+  player could send to silence the sound or break the physics.
+- Speech removes control characters. Names, chat and kick reasons from other players could
+  contain escape sequences that control the terminal of a dedicated server.
+- Values filled into translated texts are not searched for placeholders again, so a player
+  called `{points}` cannot change a text.
+- Dependencies updated in `Cargo.lock` because of security advisories: `curve25519-dalek`
+  5.1.0, `ctutils` 0.4.9, `url` 2.5.9, `rustix` 1.1.6. In your own game, run `cargo update`.
+- The documentation says plainly that a player can replace an encrypted save by a plain one.
+
+Fixed:
+
+- Online play
+  - A packet over 1 MB was not dropped but closed the connection.
+  - Quitting the game waits briefly (at most a second) until the others were told. They often
+    saw `Lost` instead of `Left` or `Closed`.
+  - On a client, packets that arrive together with `Connected` come one frame later, so the
+    scene that the game switches to gets them.
+  - `close` right after `kick` produced an event in the next session.
+  - A server that only sends pings cannot keep `join` waiting for ever.
+  - Empty names become `"Player"`.
+- Storage
+  - Saving writes a new file and then replaces the old one, so a crash or a full disk cannot
+    destroy the save.
+  - A save file that exists but cannot be read (locked, no permission) is no longer
+    overwritten; `load_error` reports it.
+  - A second broken file does not replace the first `<file>.broken`.
+  - Spaces at the start of a value are kept, keys with spaces around them are found again,
+    `add` no longer overflows, and a byte order mark from an editor is ignored.
+- Engine
+  - `ctx.quit()` in the first scene's `start` did not call `end` or save the storage. The same
+    happened with Command+Q on macOS.
+  - Physics rates above about 480 steps per second, or low frame rates, ran in slow motion.
+  - Keys pressed just before the window lost the focus stayed down, and releasing one of two
+    held shift keys released both.
+- Sound
+  - Fading out a paused sound never ended it, and music stopped while loading could be heard
+    briefly.
+  - `seek` on music that is still loading works.
+  - `play_tone` no longer keeps every tone in memory.
+  - A sound with an invalid position or pitch no longer silences everything else.
+- Speech: what is said while no speech output is found yet is printed instead of lost, and a
+  closed console does not crash the game.
+- UI
+  - Holding Enter or Escape no longer answers the next menu or dialog as well.
+  - Two widgets opened in the same frame: the lower one announces its title.
+  - `Confirm` ignores the first letter when both answers start with the same one.
+  - Sliders do not crash with swapped limits, and the limit can always be reached.
+- `Interval::tick` reports missed intervals only once, as documented.
+- `GearChanged` with gear 0 is reported when the engine stops.
+- Physics event order no longer varies between runs, and `move_by` ignores invalid distances.
+- `random::int` accepts its limits in either order, and `normalize_angle` never gives 360.
+- The README asked for version 0.1 of the crate.
 - Linux: sound works again when ALSA's `default` device points at the hardware that
   PipeWire or PulseAudio already holds. The engine now tries the `pipewire` and `pulse`
   ALSA devices first and falls back to the next device if one fails to open.

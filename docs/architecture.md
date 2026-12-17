@@ -50,14 +50,16 @@ reached through channels. No game code ever holds a lock.
    The network events are taken out of `ctx.net` for the calls and put back afterwards, so
    `ctx.net.received(..)` still sees them in `update`.
 6. `physics.clear_events()`, then physics steps at a fixed rate with an accumulator (at most
-   8 steps per frame, so a slow machine cannot spiral). `fixed_update` runs after each step.
+   two frames' worth or 0.13 s of steps per frame, 8 at 60 Hz, so a slow machine cannot
+   spiral). `fixed_update` runs after each step.
 7. `Scene::update`.
 8. `ctx.sync_world()` moves the listener and attached sounds (see [Shortcuts](#shortcuts-shortcutsrs)),
    then `ctx.sync_vehicles()` updates engine loops and plays shift and crash sounds.
 9. `apply_change()` applies `push_scene` / `pop_scene` / `switch_scene`. It loops, because a
    scene's `start` may request another change.
-10. If `ctx.quit()` was called: `shutdown()` ends all scenes, closes `ctx.net` (the others
-    are told) and saves `ctx.storage`.
+10. If `ctx.quit()` was called: `shutdown()` ends all scenes, closes `ctx.net` (and waits up
+    to a second until the others were told) and saves `ctx.storage`. Closing the window and
+    quitting in the first `start` end here too.
 
 Physics events are cleared once per frame (not per step), so events from every step of the
 frame are still visible in `update`.
@@ -387,9 +389,11 @@ call the translated versions with a fresh English `Lang`, so the text logic exis
 ## Storage (`storage.rs`)
 
 A `BTreeMap<String, String>` that is loaded from and written to `key = value` lines.
-Backslash, newline and carriage return in values are escaped. Values are converted with
+Backslash, newline, carriage return and leading spaces in values are escaped. Values are converted with
 `ToString` / `FromStr`, so numbers, `bool` and `String` work without extra code. A dirty
-flag avoids writing when nothing changed. Headless runners use in-memory storage, so tests
+flag avoids writing when nothing changed. `save` writes `<file>.tmp`, syncs it and renames it
+over the old file, so there is always one complete save. A file that exists but cannot be
+read turns saving off instead of being overwritten. Headless runners use in-memory storage, so tests
 never write files.
 
 **Encryption** (optional, `open_encrypted` / `Engine::encrypt_save`): the key is
@@ -398,7 +402,7 @@ never write files.
 ciphertext of the same `key = value` text with its 16 byte tag; the magic header is the
 associated data. Every save uses a new nonce. Loading picks the format from the header, so
 plain files still load (and are marked dirty to be rewritten encrypted). A file that fails
-to decrypt or is not text is renamed to `<file>.broken` before anything can overwrite it;
+to decrypt or is not text is renamed to `<file>.broken` (`.broken2`, ... if taken) before anything can overwrite it;
 if the rename fails, saving is disabled. The reason is kept in `load_error`. `Debug` never
 prints the key.
 
@@ -414,14 +418,24 @@ WebSocket upgrade, the key exchange and reads the hello, then runs the connectio
 starts a connect thread that parses the address (`host[:port]`, `ws://`, `wss://`), resolves
 it (IPv4 first), connects with a 5 s timeout, upgrades to a WebSocket (with TLS for
 `wss://`: rustls with the ring backend and the webpki roots), exchanges keys, sends the
-hello and waits for the welcome, then runs the connection too. Handshake reads block with a
-5 s timeout; when one times out, the connection is given up anyway.
+hello and waits for the welcome (10 s in total), then runs the connection too. Handshake
+reads block with a 5 s timeout; when one times out, the connection is given up anyway.
+
+**Limits.** Whatever a stranger sends must cost little memory and time. The accept thread
+watches every client until the game lets it in (`Waiting`): the hello must be there after 5 s
+in total, even if single bytes keep coming, and with 64 clients waiting the oldest one is
+dropped. Messages are limited to 64 KiB until the hello. `Shared` connects the threads: the
+game sets `accepted`, and data before that ends the connection. Received packets carry an
+`Unread` guard that counts their size until the game handled them; above 4 MiB the thread
+stops reading, TCP slows down the sender, and the silence does not count as a timeout. Above
+32 MiB of unsent data the connection is closed. Pongs count only as answers to own pings.
 
 One thread runs each open connection (`run`):
 
 - The socket is switched to **non-blocking**. A short read timeout would be simpler, but on
   Windows a socket whose read timed out is broken (error 10053 on the next write).
-- Each round reads every message that arrived until "would block". Pings are answered at
+- Each round reads the messages that arrived until "would block", at most 256 of them, so a
+  busy sender cannot block the other direction. Pings are answered at
   once, so the measured round trip does not depend on the frame rate. Pongs, data and the
   end of the connection become `wire::Event`s. Then it sends a ping if a second has passed,
   and waits up to 2 ms on its queue for frames from the game (`recv_timeout`), so outgoing
@@ -471,8 +485,9 @@ protocol, then the player limit. A refused client gets a bye with the reason
 only then counts as connected and produces `Connected`. Ids are counted up by the accept
 thread and never reused while it runs.
 
-**Events.** `Net::update` drains the channel at the start of the frame and builds the
-frame's `NetEvent` list. Events that the game itself causes in the middle of a frame (`kick`)
+**Events.** `Net::update` drains the channel into `inbox` at the start of the frame and builds
+the frame's `NetEvent` list. After a welcome it stops, and the rest waits for the next frame:
+games switch scenes on `Connected`, and the new scene should get what follows. Events that the game itself causes in the middle of a frame (`kick`)
 go into `pending` and appear next frame, so they are not cleared before anyone sees them.
 `joined`, `left`, `messages` and `received` return owned lists, so game code can call
 `ctx.net.send` or `ctx.speak` inside the loop.

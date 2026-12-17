@@ -109,7 +109,12 @@ impl Input {
 
     /// Forgets all held keys, e.g. when the window loses focus.
     pub(crate) fn release_all(&mut self) {
-        let keys: Vec<Key> = self.held.keys().copied().collect();
+        let mut keys: HashSet<Key> = self.held.keys().copied().collect();
+        // Keys that went down since the last frame are not in `held` yet.
+        keys.extend(self.queue.iter().filter_map(|e| match e {
+            KeyEvent::Down { key, .. } => Some(*key),
+            KeyEvent::Up { .. } => None,
+        }));
         for key in keys {
             self.queue.push(KeyEvent::Up { key });
         }
@@ -323,6 +328,15 @@ mod tests {
         assert!(input.pressed(Key::Space));
         assert!(input.released(Key::Space));
         assert!(!input.held(Key::Space));
+    }
+
+    #[test]
+    fn losing_focus_releases_fresh_keys() {
+        let mut input = Input::default();
+        input.push(KeyEvent::Down { key: Key::Up, repeat: false });
+        input.release_all();
+        input.begin_frame(Instant::now());
+        assert!(!input.held(Key::Up));
     }
 
     #[test]

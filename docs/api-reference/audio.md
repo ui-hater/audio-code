@@ -80,7 +80,8 @@ ctx.audio.play_random_at(&["hit1", "hit2"], at);
 ### `ctx.audio.play_tone(frequency: f32, seconds: f32) -> Sound`
 
 Plays a generated sine beep: `frequency` in hertz, `seconds` long, at volume 0.4. For
-prototyping without sound files. Tones are cached by frequency and length.
+prototyping without sound files. Tones are made anew each time, so changing the frequency all
+the time is fine.
 
 ```rust
 ctx.audio.play_tone(880.0, 0.1);

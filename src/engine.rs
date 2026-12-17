@@ -496,6 +496,8 @@ pub struct Runner {
     started: bool,
     accumulator: f32,
     fixed_dt: f32,
+    /// Most physics steps in one frame, so a slow computer does not fall further behind.
+    max_steps: u32,
     frame_time: Duration,
     next_frame: Instant,
 }
@@ -551,6 +553,8 @@ impl Runner {
             started: false,
             accumulator: 0.0,
             fixed_dt: 1.0 / config.physics_rate as f32,
+            // Two frames' worth, and at least about 0.13 seconds.
+            max_steps: (2 * config.physics_rate).div_ceil(config.fps).max((8 * config.physics_rate).div_ceil(60)).max(8),
             frame_time: Duration::from_secs_f64(1.0 / config.fps as f64),
             next_frame: Instant::now(),
         }
@@ -588,6 +592,9 @@ impl Runner {
 
     /// Runs one frame now. Returns `false` when the game has quit.
     pub fn frame(&mut self) -> bool {
+        if self.ctx.quit && self.scenes.is_empty() {
+            return false; // already shut down
+        }
         let now = Instant::now();
         // Schedule the next frame, but never try to catch up on missed ones.
         self.next_frame = (self.next_frame + self.frame_time).max(now);
@@ -599,6 +606,9 @@ impl Runner {
                 scene.start(&mut self.ctx);
             }
             self.apply_change();
+            if self.ctx.quit {
+                self.shutdown();
+            }
             return !self.ctx.quit;
         }
 
@@ -627,13 +637,13 @@ impl Runner {
             self.ctx.physics.clear_events();
             self.accumulator += self.ctx.time.delta();
             let mut steps = 0;
-            while self.accumulator >= self.fixed_dt && steps < 8 {
+            while self.accumulator >= self.fixed_dt && steps < self.max_steps {
                 self.accumulator -= self.fixed_dt;
                 self.ctx.physics.step(self.fixed_dt);
                 scene.fixed_update(&mut self.ctx);
                 steps += 1;
             }
-            if steps == 8 {
+            if self.accumulator >= self.fixed_dt {
                 self.accumulator = 0.0;
             }
 
@@ -681,12 +691,13 @@ impl Runner {
         }
     }
 
-    /// Ends all scenes. Called automatically when the game quits.
+    /// Ends all scenes, leaves the network game and saves the storage. Called automatically
+    /// when the game quits.
     pub fn shutdown(&mut self) {
         while let Some(mut scene) = self.scenes.pop() {
             scene.end(&mut self.ctx);
         }
-        self.ctx.net.close();
+        self.ctx.net.shutdown();
         if let Err(e) = self.ctx.storage.save() {
             eprintln!("audio-code: could not save storage: {e}");
         }
@@ -788,6 +799,47 @@ mod tests {
         let log = log.borrow();
         assert_eq!(log[0], "Connected(PeerId(1))");
         assert!(log[1].starts_with("Message(PeerId(1)"));
+    }
+
+    #[test]
+    fn quitting_in_start_ends_and_saves() {
+        struct QuitAtOnce(Rc<RefCell<Vec<String>>>);
+        impl Scene for QuitAtOnce {
+            fn start(&mut self, ctx: &mut Context) {
+                ctx.storage.set("seen", true);
+                ctx.quit();
+            }
+            fn update(&mut self, _: &mut Context) {}
+            fn end(&mut self, _: &mut Context) {
+                self.0.borrow_mut().push("end".into());
+            }
+        }
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let file = std::env::temp_dir().join(format!("audio-code-quit-{}.save", std::process::id()));
+        let mut runner = Engine::new("test").headless().build(QuitAtOnce(log.clone()));
+        runner.ctx.storage = Storage::open(&file);
+        assert!(!runner.frame());
+        assert!(!runner.frame(), "stays quit");
+        assert_eq!(*log.borrow(), ["end"]);
+        assert!(Storage::open(&file).get_or("seen", false));
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn fast_physics_keeps_up() {
+        struct Count(Rc<RefCell<u32>>);
+        impl Scene for Count {
+            fn update(&mut self, _: &mut Context) {}
+            fn fixed_update(&mut self, _: &mut Context) {
+                *self.0.borrow_mut() += 1;
+            }
+        }
+        let steps = Rc::new(RefCell::new(0));
+        let mut runner = Engine::new("test").headless().physics_rate(1000).build(Count(steps.clone()));
+        runner.frame();
+        std::thread::sleep(Duration::from_millis(30));
+        runner.frame();
+        assert!(*steps.borrow() >= 29, "only {} steps in 30 ms", steps.borrow());
     }
 
     #[test]

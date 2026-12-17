@@ -129,7 +129,9 @@ Engine::new("My game").encrypt_save("my secret word").run(MainMenu)
   authenticated (XChaCha20-Poly1305 with a key made from your secret word), so it can be
   neither read nor changed unnoticed.
 - Existing plain text saves still load and are written encrypted on the next save. Turning
-  encryption on in an update keeps your players' progress.
+  encryption on in an update keeps your players' progress. It also means that a player can
+  put a plain text file in place of the encrypted one, so do not trust a save as proof, for
+  example for an online high score.
 - If the file cannot be decrypted (edited, damaged, or saved with another secret), the game
   starts with empty storage and the file is **not** overwritten: it is renamed to
   `<file>.broken`. Tell the player:

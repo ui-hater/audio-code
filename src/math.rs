@@ -44,7 +44,9 @@ pub use glam::{Vec2, Vec3, vec2, vec3};
 
 /// Wraps an angle into the range `0.0..360.0`.
 pub fn normalize_angle(degrees: f32) -> f32 {
-    degrees.rem_euclid(360.0)
+    let angle = degrees.rem_euclid(360.0);
+    // Rounding turns tiny negative angles into exactly 360.
+    if angle >= 360.0 { 0.0 } else { angle }
 }
 
 /// Shortest signed difference `to - from` in degrees, in the range `-180.0..=180.0`.
@@ -161,9 +163,9 @@ pub mod random {
         min + fastrand::f32() * (max - min)
     }
 
-    /// Random integer in `min..=max`.
+    /// Random integer in `min..=max` (in either order).
     pub fn int(min: i64, max: i64) -> i64 {
-        fastrand::i64(min..=max)
+        fastrand::i64(min.min(max)..=min.max(max))
     }
 
     /// Returns `true` with the given probability (0.0 to 1.0).
@@ -193,6 +195,8 @@ mod tests {
         assert_eq!(direction_name(44.0), "north east");
         assert_eq!(direction_name(359.0), "north");
         assert_eq!(angle_difference(350.0, 10.0), 20.0);
+        assert_eq!(normalize_angle(-1e-9), 0.0);
+        assert!((1..=3).contains(&random::int(3, 1)));
         assert_eq!(clock_position(90.0), 3);
         assert_eq!(clock_position(0.0), 12);
         assert_eq!(describe_position(Vec3::ZERO, 0.0, Vec3::new(5.0, 0.0, 0.0)), "3 o'clock, 5 meters");

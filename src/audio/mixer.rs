@@ -92,6 +92,8 @@ pub(crate) struct Voice {
     pub fade_step: f32,
     pub stop_after_fade: bool,
 
+    /// A jump in seconds, done as soon as the sound is loaded.
+    seek: Option<f32>,
     pos: f64,
     gains: [f32; 2],
     lowpass: f32,
@@ -115,6 +117,7 @@ impl Voice {
             target_volume: 1.0,
             fade_step: 0.0,
             stop_after_fade: false,
+            seek: None,
             pos: 0.0,
             gains: [1.0, 1.0],
             lowpass: 1.0,
@@ -154,7 +157,7 @@ impl Voice {
                     self.fade_step = fade_step(self.volume, fade, rate);
                 }
             }
-            Change::Pitch(p) => self.pitch = p.clamp(0.01, 16.0),
+            Change::Pitch(p) => self.pitch = valid_pitch(p),
             Change::Pan(p) => self.pan = p.clamp(-1.0, 1.0),
             Change::Position(p) => {
                 if let Some(s) = &mut self.spatial {
@@ -169,12 +172,7 @@ impl Voice {
                     s.max_distance = max.max(s.min_distance + 0.01);
                 }
             }
-            Change::Seek(seconds) => {
-                if let Some(data) = self.slot.get() {
-                    self.pos = (seconds.max(0.0) as f64 * data.sample_rate as f64)
-                        .min(data.frames().saturating_sub(1) as f64);
-                }
-            }
+            Change::Seek(seconds) => self.seek = Some(seconds),
         }
     }
 
@@ -219,6 +217,10 @@ impl Voice {
         let cutoff = math::lerp(20_000.0, 2_500.0, muffle);
         let lowpass = 1.0 - (-std::f32::consts::TAU * cutoff / rate).exp();
 
+        // An invalid position or rolloff must not poison the mix.
+        if !gain.is_finite() || !pan.is_finite() || !lowpass.is_finite() {
+            return ([0.0, 0.0], 1.0);
+        }
         let angle = (pan + 1.0) * FRAC_PI_4;
         ([angle.cos() * gain, angle.sin() * gain], lowpass)
     }
@@ -226,6 +228,11 @@ impl Voice {
     /// Mixes this voice into `out` (stereo interleaved). Returns `false` once finished.
     fn render(&mut self, out: &mut [f32], listener: &Listener, group_gain: f32, rate: f32) -> bool {
         if self.is_finished() {
+            return false;
+        }
+        // Nothing is heard that could fade out, so a stop takes effect at once.
+        if self.stop_after_fade && (self.paused || self.slot.get().is_none()) {
+            self.finish();
             return false;
         }
         let slot = self.slot.clone();
@@ -236,6 +243,10 @@ impl Voice {
             }
             return true; // Still loading.
         };
+        if let Some(seconds) = self.seek.take() {
+            self.pos =
+                (seconds.max(0.0) as f64 * data.sample_rate as f64).min(data.frames().saturating_sub(1) as f64);
+        }
         if self.paused {
             return true;
         }
@@ -337,6 +348,11 @@ impl Voice {
     }
 }
 
+/// Limits a playback speed. Anything that is not a number plays at normal speed.
+pub(crate) fn valid_pitch(pitch: f32) -> f32 {
+    if pitch.is_nan() { 1.0 } else { pitch.clamp(0.01, 16.0) }
+}
+
 fn fade_step(distance: f32, seconds: f32, rate: f32) -> f32 {
     if seconds <= 0.0 { f32::INFINITY } else { distance / (seconds * rate) }
 }
@@ -408,7 +424,7 @@ impl Mixer {
         let (listener, rate, master, groups) = (self.listener, self.rate, self.master, self.groups);
         self.voices.retain_mut(|v| v.render(out, &listener, master * groups[v.group.index()], rate));
         for s in out.iter_mut() {
-            *s = s.clamp(-1.0, 1.0);
+            *s = if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) };
         }
     }
 }
@@ -438,6 +454,53 @@ mod tests {
         mixer.render(&mut out);
         assert!(shared.finished.load(Ordering::Acquire));
         assert!(mixer.voices.is_empty());
+    }
+
+    #[test]
+    fn stopping_a_paused_or_loading_sound_ends_it() {
+        let (tx, rx) = channel();
+        let mut mixer = Mixer::new(rx, 44_100);
+        let (v, paused) = voice(1, SoundData::from_samples(vec![0.5; 10_000], 1, 44_100));
+        tx.send(Command::Play(v)).unwrap();
+        tx.send(Command::Change(1, Change::Paused(true))).unwrap();
+        tx.send(Command::Change(1, Change::Stop { fade: 1.0 })).unwrap();
+        let loading = Arc::new(VoiceShared::default());
+        let v = Voice::new(2, Arc::new(SoundSlot::default()), loading.clone(), Group::Music);
+        tx.send(Command::Play(Box::new(v))).unwrap();
+        tx.send(Command::Change(2, Change::Stop { fade: 1.0 })).unwrap();
+        mixer.render(&mut [0.0; 64]);
+        assert!(paused.finished.load(Ordering::Acquire));
+        assert!(loading.finished.load(Ordering::Acquire));
+        assert!(mixer.voices.is_empty());
+    }
+
+    #[test]
+    fn seek_waits_for_loading() {
+        let (tx, rx) = channel();
+        let mut mixer = Mixer::new(rx, 44_100);
+        let slot = Arc::new(SoundSlot::default());
+        let shared = Arc::new(VoiceShared::default());
+        tx.send(Command::Play(Box::new(Voice::new(1, slot.clone(), shared.clone(), Group::Music)))).unwrap();
+        tx.send(Command::Change(1, Change::Seek(1.0))).unwrap();
+        mixer.render(&mut [0.0; 64]);
+        slot.fill(SoundData::from_samples(vec![0.5; 88_200], 1, 44_100));
+        mixer.render(&mut [0.0; 64]);
+        assert!(f64::from_bits(shared.position.load(Ordering::Relaxed)) >= 1.0);
+    }
+
+    #[test]
+    fn invalid_numbers_do_not_silence_other_sounds() {
+        let (tx, rx) = channel();
+        let mut mixer = Mixer::new(rx, 44_100);
+        let (mut bad, _) = voice(1, SoundData::from_samples(vec![0.5; 1000], 1, 44_100));
+        bad.spatial = Some(Spatial { position: Vec3::NAN, min_distance: 1.0, max_distance: 30.0, rolloff: 1.0 });
+        let (good, _) = voice(2, SoundData::from_samples(vec![0.5; 1000], 1, 44_100));
+        tx.send(Command::Play(bad)).unwrap();
+        tx.send(Command::Play(good)).unwrap();
+        tx.send(Command::Change(1, Change::Pitch(f32::NAN))).unwrap();
+        let mut out = vec![0.0; 64];
+        mixer.render(&mut out);
+        assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-4));
     }
 
     #[test]

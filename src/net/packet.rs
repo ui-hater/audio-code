@@ -182,15 +182,17 @@ impl Packet {
     }
 
     /// The value at `index` as a decimal number. Whole numbers and `bool` convert, text is
-    /// parsed. Anything else gives 0.0.
+    /// parsed. Anything else gives 0.0, and so do infinity and "not a number", which another
+    /// player could send to break calculations.
     pub fn float(&self, index: usize) -> f32 {
-        match self.get(index) {
+        let value = match self.get(index) {
             Some(Arg::Int(v)) => *v as f32,
             Some(Arg::Float(v)) => *v as f32,
             Some(Arg::Bool(v)) => *v as u8 as f32,
             Some(Arg::Text(v)) => v.trim().parse().unwrap_or(0.0),
             _ => 0.0,
-        }
+        };
+        if value.is_finite() { value } else { 0.0 }
     }
 
     /// The value at `index` as `bool`. Numbers are `true` when not zero, text when it is
@@ -214,23 +216,25 @@ impl Packet {
     }
 
     /// The value at `index` as a 2D vector. A 3D vector loses its z. Anything else gives
-    /// `Vec2::ZERO`.
+    /// `Vec2::ZERO`, also a vector with infinite or invalid numbers.
     pub fn vec2(&self, index: usize) -> Vec2 {
-        match self.get(index) {
+        let value = match self.get(index) {
             Some(Arg::Vec2(v)) => *v,
             Some(Arg::Vec3(v)) => v.truncate(),
             _ => Vec2::ZERO,
-        }
+        };
+        if value.is_finite() { value } else { Vec2::ZERO }
     }
 
     /// The value at `index` as a 3D vector. A 2D vector gets z = 0. Anything else gives
-    /// `Vec3::ZERO`.
+    /// `Vec3::ZERO`, also a vector with infinite or invalid numbers.
     pub fn vec3(&self, index: usize) -> Vec3 {
-        match self.get(index) {
+        let value = match self.get(index) {
             Some(Arg::Vec3(v)) => *v,
             Some(Arg::Vec2(v)) => v.extend(0.0),
             _ => Vec3::ZERO,
-        }
+        };
+        if value.is_finite() { value } else { Vec3::ZERO }
     }
 
     /// The value at `index` as a player id (stored with `.with(peer)`). Anything that is not
@@ -427,5 +431,18 @@ mod tests {
         assert_eq!(p.vec3(2), Vec3::new(1.0, 2.0, 0.0));
         assert!(p.bool(0));
         assert!(!p.bool(9));
+    }
+
+    #[test]
+    fn invalid_numbers_become_zero() {
+        let p = Packet::new("x")
+            .with(f32::NAN)
+            .with(1e300)
+            .with("inf")
+            .with(Vec2::new(1.0, f32::INFINITY))
+            .with(Vec3::new(f32::NAN, 1.0, 1.0));
+        assert_eq!((p.float(0), p.float(1), p.float(2)), (0.0, 0.0, 0.0));
+        assert_eq!(p.vec2(3), Vec2::ZERO);
+        assert_eq!(p.vec3(4), Vec3::ZERO);
     }
 }

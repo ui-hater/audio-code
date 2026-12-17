@@ -6,10 +6,11 @@
 //! connection has one thread that writes what the game queued, sends a ping every second and
 //! reads what arrived. The game thread only talks to it through channels.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
 use super::crypto::{Cipher, KeyPair};
-use super::packet::{Packet, Reader, put_str};
+use super::packet::{Arg, Packet, Reader, put_str};
 use super::{DEFAULT_PORT, Reason};
 
 /// Changes whenever the frames change. Both sides must match.
@@ -38,6 +39,22 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(2);
 /// How long a closing connection waits for the other side to confirm.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
+/// Largest message accepted before the hello was read. Strangers cannot make us store more.
+const MAX_HANDSHAKE_MESSAGE: usize = 64 << 10;
+/// How many clients may be on their way in (connected, but not yet accepted by the game).
+/// Beyond this the oldest one is dropped, so idle connections cannot lock out real players.
+const MAX_WAITING: usize = 64;
+/// How much received data of one connection may wait for the game. Beyond this the connection
+/// is not read until the game catches up, which slows down the sender.
+/// (Smaller in tests, because encryption is very slow without optimizations.)
+const MAX_UNREAD: usize = if cfg!(test) { 64 << 10 } else { 4 << 20 };
+/// How much data may wait because the other side does not read it. Beyond this the connection
+/// is closed.
+const MAX_UNSENT: usize = if cfg!(test) { MAX_FRAME + (128 << 10) } else { 32 << 20 };
+/// How many messages are read before the connection thread looks after sending again.
+const READS_PER_TURN: usize = 256;
+/// Texts in a bye are cut to this many characters.
+const MAX_REASON: usize = 200;
 
 pub(crate) enum Frame {
     Hello { protocol: u16, game: String, version: String, name: String },
@@ -106,7 +123,7 @@ impl Frame {
             4 => Frame::Data(Packet::decode(&mut r)?),
             5 => {
                 let code = r.u8()?;
-                let text = r.str()?;
+                let text = clean_reason(&r.str()?);
                 Frame::Bye(match code {
                     1 => Reason::Closed,
                     2 => Reason::Kicked(text),
@@ -120,6 +137,11 @@ impl Frame {
         };
         Some(frame)
     }
+}
+
+/// Makes a text from the other side safe to speak and print: one line, limited length.
+fn clean_reason(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_REASON).collect()
 }
 
 /// The unencrypted key message: magic plus a public key.
@@ -137,7 +159,7 @@ pub(crate) enum Event {
     Hello { link: Link, protocol: u16, game: String, version: String, name: String },
     /// Client: the server accepted us.
     Welcome { link: Link, id: u32, name: String },
-    Data { peer: u32, packet: Packet },
+    Data { peer: u32, packet: Packet, _unread: Unread },
     Ping { peer: u32, seconds: f32 },
     Closed { peer: u32, reason: Reason },
 }
@@ -150,13 +172,70 @@ pub(crate) enum Out {
     Close,
 }
 
+/// What the threads that deal with one connection know about it.
+#[derive(Default)]
+pub(crate) struct Shared {
+    /// The other side said hello (server side only).
+    greeted: AtomicBool,
+    /// The game let the other side in, so it may send packets.
+    accepted: AtomicBool,
+    /// The connection thread is done and the socket is closed.
+    done: AtomicBool,
+    /// Memory used by received packets the game has not seen yet.
+    unread: AtomicUsize,
+}
+
+impl Shared {
+    pub(crate) fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+}
+
+/// Sets [`Shared::done`] when the connection thread ends, whatever the reason.
+struct DoneGuard(Arc<Shared>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::Release);
+    }
+}
+
+/// Counts a received packet as unread until the game handled (or dropped) it.
+pub(crate) struct Unread {
+    shared: Arc<Shared>,
+    size: usize,
+}
+
+impl Unread {
+    fn new(shared: &Arc<Shared>, size: usize) -> Self {
+        shared.unread.fetch_add(size, Ordering::Relaxed);
+        Self { shared: shared.clone(), size }
+    }
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        self.shared.unread.fetch_sub(self.size, Ordering::Relaxed);
+    }
+}
+
 /// The game thread's handle to one connection.
 pub(crate) struct Link {
     pub(crate) id: u32,
     out: Sender<Out>,
+    shared: Arc<Shared>,
 }
 
 impl Link {
+    /// Lets the other side in: from now on it may send packets.
+    pub(crate) fn accept(&self) {
+        self.shared.accepted.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
     pub(crate) fn send(&self, bytes: Arc<[u8]>) {
         let _ = self.out.send(Out::Bytes(bytes));
     }
@@ -174,9 +253,20 @@ impl Link {
     }
 }
 
+/// The limits during the handshake. [`raise_limits`] follows once the other side is known.
 fn ws_config() -> WebSocketConfig {
-    // Room for the encryption tag on top of the largest frame.
-    WebSocketConfig::default().max_message_size(Some(MAX_FRAME + 64)).max_frame_size(Some(MAX_FRAME + 64))
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_HANDSHAKE_MESSAGE))
+        .max_frame_size(Some(MAX_HANDSHAKE_MESSAGE))
+        .max_write_buffer_size(MAX_UNSENT)
+}
+
+fn raise_limits<S>(ws: &mut WebSocket<S>) {
+    ws.set_config(|config| {
+        // Room for the encryption tag on top of the largest frame.
+        config.max_message_size = Some(MAX_FRAME + 64);
+        config.max_frame_size = Some(MAX_FRAME + 64);
+    });
 }
 
 fn is_timeout(e: &tungstenite::Error) -> bool {
@@ -210,6 +300,12 @@ impl<S: Read + Write> Conn<S> {
             .open(&data)
             .and_then(|plain| Frame::decode(&plain))
             .ok_or_else(|| Reason::Failed("the other side sent invalid data".into()))
+    }
+
+    /// Says goodbye to the other side (`peer` 0 is the server), then closes.
+    fn leave(mut self, peer: u32) {
+        let _ = self.send(&Frame::Bye(if peer == 0 { Reason::Left } else { Reason::Closed }));
+        self.close();
     }
 
     /// Closes the WebSocket and waits briefly for the other side, so a bye sent just before
@@ -247,9 +343,18 @@ fn read_binary<S: Read + Write>(ws: &mut WebSocket<S>) -> Result<Vec<u8>, Reason
 /// reports everything else.
 ///
 /// The socket is non-blocking from here on. (A read timeout cannot be used instead: on Windows
-/// a socket whose read timed out is broken.) The thread reads everything that arrived, then
-/// waits up to [`POLL`] for the game to queue something.
-fn run<S: Read + Write>(mut conn: Conn<S>, peer: u32, events: Sender<Event>, queue: Receiver<Out>) {
+/// a socket whose read timed out is broken.) The thread reads what arrived, then waits up to
+/// [`POLL`] for the game to queue something.
+///
+/// Nothing the other side does may cost unlimited memory or time: see [`MAX_UNREAD`],
+/// [`MAX_UNSENT`] and [`READS_PER_TURN`].
+fn run<S: Read + Write>(
+    mut conn: Conn<S>,
+    peer: u32,
+    events: Sender<Event>,
+    queue: Receiver<Out>,
+    shared: Arc<Shared>,
+) {
     if conn.control.set_nonblocking(true).is_err() {
         let _ = events.send(Event::Closed { peer, reason: Reason::Lost("the connection could not be set up".into()) });
         return;
@@ -257,10 +362,12 @@ fn run<S: Read + Write>(mut conn: Conn<S>, peer: u32, events: Sender<Event>, que
     let epoch = Instant::now();
     let mut next_ping = epoch + PING_EVERY;
     let mut heard = epoch;
+    let mut open_pings = 0u32;
     let lost = |e: tungstenite::Error| match e {
         tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
             Reason::Lost("the connection was closed".into())
         }
+        tungstenite::Error::WriteBufferFull(_) => Reason::Lost("the other side is too slow".into()),
         e => Reason::Lost(e.to_string()),
     };
     // Writing may report "would block": the data then waits in the WebSocket's buffer and goes
@@ -270,7 +377,14 @@ fn run<S: Read + Write>(mut conn: Conn<S>, peer: u32, events: Sender<Event>, que
         _ => Ok(()),
     };
     let reason = 'conn: loop {
-        loop {
+        let mut reads = 0;
+        while reads < READS_PER_TURN {
+            if shared.unread.load(Ordering::Relaxed) >= MAX_UNREAD {
+                // The game does not keep up. Waiting is our choice, so it is not a timeout.
+                heard = Instant::now();
+                break;
+            }
+            reads += 1;
             let event = match conn.ws.read() {
                 Ok(Message::Binary(data)) => {
                     heard = Instant::now();
@@ -284,11 +398,20 @@ fn run<S: Read + Write>(mut conn: Conn<S>, peer: u32, events: Sender<Event>, que
                             }
                             continue;
                         }
+                        // Only answers to our own pings count, so nobody can flood the game.
+                        Frame::Pong(_) if open_pings == 0 => continue,
                         Frame::Pong(t) => {
+                            open_pings -= 1;
                             let seconds = epoch.elapsed().saturating_sub(Duration::from_micros(t)).as_secs_f32();
                             Event::Ping { peer, seconds }
                         }
-                        Frame::Data(packet) => Event::Data { peer, packet },
+                        Frame::Data(_) if !shared.accepted.load(Ordering::Acquire) => {
+                            break 'conn Reason::Lost("the other side sent data before it was let in".into());
+                        }
+                        Frame::Data(packet) => {
+                            let size = data.len() + packet.len() * size_of::<Arg>();
+                            Event::Data { peer, packet, _unread: Unread::new(&shared, size) }
+                        }
                         Frame::Bye(reason) => break 'conn reason,
                         Frame::Hello { .. } | Frame::Welcome { .. } => continue,
                     }
@@ -302,7 +425,8 @@ fn run<S: Read + Write>(mut conn: Conn<S>, peer: u32, events: Sender<Event>, que
                 Err(e) => break 'conn lost(e),
             };
             if events.send(event).is_err() {
-                break 'conn Reason::Left; // the game closed the network; nobody listens any more
+                // The game closed the network. The queue says how to end (it may hold a bye).
+                break;
             }
         }
         if heard.elapsed() > TIMEOUT {
@@ -310,6 +434,7 @@ fn run<S: Read + Write>(mut conn: Conn<S>, peer: u32, events: Sender<Event>, que
         }
         if Instant::now() >= next_ping {
             next_ping += PING_EVERY;
+            open_pings += 1;
             let micros = epoch.elapsed().as_micros() as u64;
             if let Err(reason) = written(conn.write(&Frame::Ping(micros).encode())) {
                 break reason;
@@ -318,7 +443,9 @@ fn run<S: Read + Write>(mut conn: Conn<S>, peer: u32, events: Sender<Event>, que
         if let Err(reason) = written(conn.ws.flush()) {
             break reason;
         }
-        let mut next = queue.recv_timeout(POLL).map_err(|e| match e {
+        // Do not wait when there is more to read.
+        let wait = if reads < READS_PER_TURN { POLL } else { Duration::ZERO };
+        let mut next = queue.recv_timeout(wait).map_err(|e| match e {
             RecvTimeoutError::Timeout => TryRecvError::Empty,
             RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
         });
@@ -329,9 +456,14 @@ fn run<S: Read + Write>(mut conn: Conn<S>, peer: u32, events: Sender<Event>, que
                         break 'conn reason;
                     }
                 }
-                Ok(Out::Close) | Err(TryRecvError::Disconnected) => {
-                    // Closed by our own game: it already knows, so no event.
+                // Closed by our own game: it already knows, so no event.
+                Ok(Out::Close) => {
                     conn.close();
+                    return;
+                }
+                // The game closed the network before it saw this connection.
+                Err(TryRecvError::Disconnected) => {
+                    conn.leave(peer);
                     return;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -350,20 +482,61 @@ fn prepare(stream: &TcpStream) -> io::Result<TcpStream> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.try_clone()
+}
+
+/// A client on its way in, watched by the accept thread.
+struct Waiting {
+    since: Instant,
+    socket: TcpStream,
+    shared: Arc<Shared>,
+}
+
+impl Waiting {
+    fn drop_client(&self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// Whether this client still needs watching. Drops it when it takes too long to say hello.
+    /// (The read timeout alone is not enough: sending one byte now and then would reset it.)
+    fn check(&self) -> bool {
+        if self.shared.is_done() || self.shared.accepted.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.shared.greeted.load(Ordering::Acquire) && self.since.elapsed() > HANDSHAKE_TIMEOUT {
+            self.drop_client();
+            return false;
+        }
+        true
+    }
 }
 
 /// Accepts clients until `stop` is set. Each client gets its own thread.
 pub(crate) fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, events: Sender<Event>) {
     let mut next_id = 1;
+    let mut waiting: VecDeque<Waiting> = VecDeque::new();
     while !stop.load(Ordering::Relaxed) {
+        waiting.retain(Waiting::check);
         match listener.accept() {
             Ok((stream, _)) => {
+                let Ok(socket) = stream.try_clone() else {
+                    continue;
+                };
+                if waiting.len() >= MAX_WAITING
+                    && let Some(oldest) = waiting.pop_front()
+                {
+                    oldest.drop_client();
+                }
                 let (id, events) = (next_id, events.clone());
                 next_id += 1;
-                let _ = thread::Builder::new()
-                    .name(format!("audio-code net connection {id}"))
-                    .spawn(move || serve(stream, id, events));
+                let shared = Arc::new(Shared::default());
+                let done = DoneGuard(shared.clone());
+                waiting.push_back(Waiting { since: Instant::now(), socket, shared: shared.clone() });
+                let _ = thread::Builder::new().name(format!("audio-code net connection {id}")).spawn(move || {
+                    let _done = done;
+                    serve(stream, id, events, shared);
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(15)),
             Err(_) => thread::sleep(Duration::from_millis(100)),
@@ -373,7 +546,7 @@ pub(crate) fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, events: 
 
 /// Server side of one connection. Anything that is not one of our clients is dropped
 /// without a word.
-fn serve(stream: TcpStream, id: u32, events: Sender<Event>) {
+fn serve(stream: TcpStream, id: u32, events: Sender<Event>, shared: Arc<Shared>) {
     let Ok(control) = prepare(&stream) else {
         return;
     };
@@ -396,10 +569,12 @@ fn serve(stream: TcpStream, id: u32, events: Sender<Event>) {
     let Ok(Frame::Hello { protocol, game, version, name }) = conn.read_frame() else {
         return;
     };
+    shared.greeted.store(true, Ordering::Release);
+    raise_limits(&mut conn.ws);
     let (out, queue) = std::sync::mpsc::channel();
-    let link = Link { id, out };
+    let link = Link { id, out, shared: shared.clone() };
     if events.send(Event::Hello { link, protocol, game, version, name }).is_ok() {
-        run(conn, id, events, queue);
+        run(conn, id, events, queue, shared);
     }
 }
 
@@ -414,11 +589,17 @@ pub(crate) fn connect(address: String, hello: Frame, events: Sender<Event>) {
         }
     };
     match handshake(&target, &hello) {
-        Ok((conn, id, name)) => {
+        Ok((mut conn, id, name)) => {
+            raise_limits(&mut conn.ws);
+            let shared = Arc::new(Shared::default());
+            let _done = DoneGuard(shared.clone());
             let (out, queue) = std::sync::mpsc::channel();
-            if events.send(Event::Welcome { link: Link { id: 0, out }, id, name }).is_ok() {
-                run(conn, 0, events, queue);
-            }
+            let link = Link { id: 0, out, shared: shared.clone() };
+            link.accept();
+            // If the game does not want to join any more, `run` finds the queue closed and
+            // tells the server.
+            let _ = events.send(Event::Welcome { link, id, name });
+            run(conn, 0, events, queue, shared);
         }
         Err(reason) => {
             let _ = events.send(Event::Closed { peer: 0, reason });
@@ -431,7 +612,8 @@ type ClientStream = tungstenite::stream::MaybeTlsStream<TcpStream>;
 #[cfg(not(feature = "tls"))]
 type ClientStream = TcpStream;
 
-fn handshake(target: &Target, hello: &Frame) -> Result<(Conn<ClientStream>, u32, String), Reason> {
+/// Connects, exchanges keys and says hello.
+fn say_hello(target: &Target, hello: &Frame) -> Result<Conn<ClientStream>, Reason> {
     let failed = |e: io::Error| Reason::Failed(e.to_string());
     let stream = open(&target.host, target.port)?;
     let control = prepare(&stream).map_err(failed)?;
@@ -443,12 +625,23 @@ fn handshake(target: &Target, hello: &Frame) -> Result<(Conn<ClientStream>, u32,
     let cipher = Cipher::new(keys, server_key, true).ok_or_else(unexpected)?;
     let mut conn = Conn { ws, cipher, control };
     conn.send(hello).map_err(|e| Reason::Failed(e.to_string()))?;
+    Ok(conn)
+}
+
+/// Says hello and waits until the server lets us in.
+fn handshake(target: &Target, hello: &Frame) -> Result<(Conn<ClientStream>, u32, String), Reason> {
+    let mut conn = say_hello(target, hello)?;
+    let start = Instant::now();
     loop {
+        // Pings keep arriving while the host's game is busy, so the read timeout is not enough.
+        if start.elapsed() > TIMEOUT {
+            return Err(Reason::Failed("the server did not answer".into()));
+        }
         match conn.read_frame()? {
             Frame::Welcome { id, name } => return Ok((conn, id, name)),
             Frame::Bye(reason) => return Err(reason),
             Frame::Ping(_) | Frame::Pong(_) => {}
-            _ => return Err(unexpected()),
+            _ => return Err(Reason::Failed("the server answered with something unexpected".into())),
         }
     }
 }
@@ -589,5 +782,161 @@ mod tests {
         assert_eq!(t("wss://example.com:8443/x"), Ok(("wss://example.com:8443/x".into(), "example.com".into(), 8443, true)));
         assert!(t("example.com:port").is_err());
         assert!(t("").is_err());
+    }
+
+    #[test]
+    fn bye_texts_are_cleaned() {
+        let long = format!("a\u{1b}[2J\nb{}", "x".repeat(5000));
+        let Some(Frame::Bye(Reason::Kicked(text))) = Frame::decode(&Frame::Bye(Reason::Kicked(long)).encode()) else {
+            panic!("a bye decodes");
+        };
+        assert!(text.starts_with("a [2J bx"));
+        assert_eq!(text.chars().count(), MAX_REASON);
+    }
+
+    /// A server without a game: the test plays the game's part.
+    struct Server {
+        events: Receiver<Event>,
+        address: Target,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Server {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = Target::parse(&listener.local_addr().unwrap().to_string()).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (tx, events) = std::sync::mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            thread::spawn(move || accept_loop(listener, flag, tx));
+            Self { events, address, stop }
+        }
+
+        fn connect(&self) -> Conn<ClientStream> {
+            let hello = Frame::Hello { protocol: PROTOCOL, game: "g".into(), version: "".into(), name: "n".into() };
+            say_hello(&self.address, &hello).unwrap_or_else(|_| panic!("connects"))
+        }
+
+        fn event(&self) -> Event {
+            self.events.recv_timeout(Duration::from_secs(60)).expect("an event arrives")
+        }
+
+        fn hello(&self) -> Link {
+            match self.event() {
+                Event::Hello { link, .. } => link,
+                _ => panic!("expected a hello"),
+            }
+        }
+
+        /// Skips pings and data until the connection ends.
+        fn closed(&self) -> Reason {
+            loop {
+                if let Event::Closed { reason, .. } = self.event() {
+                    return reason;
+                }
+            }
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn data_before_the_welcome_ends_the_connection() {
+        let server = Server::start();
+        let mut client = server.connect();
+        let _link = server.hello();
+        client.send(&Frame::Data("cheat".into())).unwrap();
+        assert!(matches!(server.closed(), Reason::Lost(_)));
+    }
+
+    #[test]
+    fn a_flood_waits_until_the_game_catches_up() {
+        const PACKETS: usize = 60;
+        let server = Server::start();
+        let mut client = server.connect();
+        let link = server.hello();
+        link.accept();
+        let sender = thread::spawn(move || {
+            client.control.set_write_timeout(None).unwrap();
+            for _ in 0..PACKETS {
+                client.send(&Frame::Data(Packet::new("x").with(vec![0u8; 10_000]))).unwrap();
+            }
+            client
+        });
+        thread::sleep(Duration::from_millis(1500));
+        let shared = link.shared();
+        let unread = shared.unread.load(Ordering::Relaxed);
+        assert!((MAX_UNREAD..MAX_UNREAD + 11_000).contains(&unread), "{unread} bytes wait");
+        // Nothing is lost: the rest arrives once the game reads.
+        let mut arrived = 0;
+        while arrived < PACKETS {
+            match server.event() {
+                Event::Data { .. } => arrived += 1,
+                Event::Ping { .. } => {}
+                _ => panic!("the connection stays open"),
+            }
+        }
+        assert_eq!(shared.unread.load(Ordering::Relaxed), 0);
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn unasked_pongs_are_ignored() {
+        let server = Server::start();
+        let mut client = server.connect();
+        let link = server.hello();
+        link.accept();
+        for _ in 0..1000 {
+            client.send(&Frame::Pong(0)).unwrap();
+        }
+        client.send(&Frame::Data("end".into())).unwrap();
+        let mut pings = 0;
+        while let Event::Ping { .. } = server.event() {
+            pings += 1;
+        }
+        assert!(pings <= 1, "{pings} pings reported");
+    }
+
+    #[test]
+    fn a_receiver_that_does_not_read_is_dropped() {
+        let server = Server::start();
+        let client = server.connect();
+        let link = server.hello();
+        link.accept();
+        let frame: Arc<[u8]> = Frame::Data(Packet::new("x").with(vec![0u8; 100_000])).encode().into();
+        for _ in 0..80 {
+            link.send(frame.clone());
+        }
+        assert_eq!(server.closed(), Reason::Lost("the other side is too slow".into()));
+        drop(client);
+    }
+
+    #[test]
+    fn idle_connections_do_not_lock_players_out() {
+        let server = Server::start();
+        let start = Instant::now();
+        let idle: Vec<TcpStream> =
+            (0..MAX_WAITING + 20).map(|_| TcpStream::connect(("127.0.0.1", server.address.port)).unwrap()).collect();
+        let _client = server.connect();
+        server.hello();
+        let gone = |mut s: &TcpStream, wait: u64| {
+            s.set_read_timeout(Some(Duration::from_millis(wait))).unwrap();
+            match s.read(&mut [0; 1]) {
+                Ok(n) => n == 0,
+                Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            }
+        };
+        assert!(gone(&idle[0], 2000), "the oldest made room");
+        // The last one sends a byte now and then, which does not buy it more time.
+        let mut last = idle.last().unwrap();
+        while last.write_all(b"G").is_ok() {
+            assert!(start.elapsed() < HANDSHAKE_TIMEOUT * 3, "still connected");
+            thread::sleep(Duration::from_millis(300));
+        }
     }
 }

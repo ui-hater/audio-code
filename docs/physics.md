@@ -370,7 +370,7 @@ ctx.physics.set_velocity(lift, vec3(0.0, 0.0, 2.0));   // goes up at 2 m/s, and 
 ## What happens in one step
 
 The world steps automatically at a fixed rate (`Engine::physics_rate`, 60 steps per second
-by default). If a frame takes longer, several steps (at most 8) run in that frame, so the
+by default). If a frame takes longer, several steps (at most about 0.13 seconds' worth) run in that frame, so the
 simulation speed does not depend on the frame rate. A higher rate is more precise and costs
 more CPU; 60 is plenty for most games. Your scene's `fixed_update` runs right after each
 step, `update` once per frame after all steps.
